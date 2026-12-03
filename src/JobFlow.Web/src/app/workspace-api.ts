@@ -22,7 +22,7 @@ export async function requestApi(path: string, method = 'GET', body?: unknown, s
 export async function readCollections(keys: string[], signal: AbortSignal) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(30000)]);
   const results = await Promise.allSettled(keys.map(key =>
-    requestApi(key === 'vacancies' ? 'vacancies?includeArchived=true' : key, 'GET', undefined, deadline)));
+    requestApi(key === 'vacancies' ? 'vacancies?includeArchived=true' : key==='tasks'?'tasks?includeRemoved=true':key, 'GET', undefined, deadline)));
   const records: Record<string, Row[]> = {};
   const failed: string[] = [];
   results.forEach((result, index) => {

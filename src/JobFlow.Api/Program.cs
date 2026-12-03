@@ -40,7 +40,14 @@ builder.Logging.AddJsonConsole();
 builder.Logging.AddFilter("Microsoft.AspNetCore.Hosting.Diagnostics", LogLevel.Warning);
 var app = builder.Build();
 using (var scope = app.Services.CreateScope())
-    await scope.ServiceProvider.GetRequiredService<JobFlowDb>().Database.MigrateAsync();
+{
+    var startupDb = scope.ServiceProvider.GetRequiredService<JobFlowDb>();
+    await startupDb.Database.MigrateAsync();
+    if (DateTimeOffset.TryParse(Environment.GetEnvironmentVariable("JOBFLOW_LAST_BOOT_UTC"), out var boot) && boot <= DateTimeOffset.UtcNow)
+        await startupDb.Set<AgentExecution>().Where(x => x.Status == "Running" && x.CreatedAt < boot.UtcDateTime)
+            .ExecuteUpdateAsync(update => update.SetProperty(x => x.Status, "Interrupted")
+                .SetProperty(x => x.Error, "Вызов агента прервала перезагрузка компьютера."));
+}
 
 app.Use(async (context, next) =>
 {
@@ -75,6 +82,7 @@ app.MapGet("/api/status", async (JobFlowDb db) => new {
     unavailable = new[] { "BrowserAct plugin" }, browserWorkflowAvailable = true
 });
 app.MapGet("/api/profiles", async (JobFlowDb db) => await db.Profiles.AsNoTracking().OrderBy(x => x.Name).ToListAsync());
+app.MapProfileAnswerEndpoints();
 app.MapPost("/api/profiles", async (CandidateProfile input, JobFlowDb db) =>
 {
     Required(input.Name, "Profile name");
@@ -186,8 +194,14 @@ app.MapPut("/api/agents/{id:guid}", async (Guid id, AgentProfile input, JobFlowD
 });
 app.MapPost("/api/agents/{id:guid}/execute", async (Guid id, AgentInput input, IAgentExecutor executor, CancellationToken ct) =>
     Results.Ok(await executor.ExecuteAsync(new(id, input.Input), ct)));
-app.MapGet("/api/vacancies", async (bool? includeArchived, JobFlowDb db) => await db.Vacancies.AsNoTracking()
-    .Where(x => includeArchived == true || !x.IsArchived).OrderByDescending(x => x.CreatedAt).ToListAsync());
+app.MapGet("/api/vacancies", async (bool? includeArchived, JobFlowDb db, CancellationToken ct) =>
+{
+    var rows = await db.Vacancies.AsNoTracking().Where(x => includeArchived == true || !x.IsArchived)
+        .OrderByDescending(x => x.CreatedAt).ToListAsync(ct);
+    var sources = await VacancySources.LoadAsync(db, ct);
+    rows.ForEach(sources.Decorate);
+    return rows;
+});
 app.MapPost("/api/vacancies", async (Vacancy input, JobFlowDb db) =>
 {
     Required(input.Title, "Title"); Required(input.ExternalId, "External ID");
@@ -199,13 +213,26 @@ app.MapDelete("/api/vacancies/{id:guid}", async (Guid id, JobFlowDb db) =>
     var row = await db.Vacancies.FindAsync(id) ?? throw new KeyNotFoundException("Vacancy not found.");
     if (await db.Set<WorkflowDefinition>().AnyAsync(x => x.LeaseUntil > DateTime.UtcNow))
         return Results.Conflict(new { error = "Дождитесь завершения workflow перед удалением вакансии." });
-    if (!row.IsArchived) { row.IsArchived = true; Audit(db, row, "Archived"); await db.SaveChangesAsync(); }
+    var ids = (await VacancySources.LoadAsync(db, default)).Members(id);
+    foreach (var member in await db.Vacancies.Where(x => ids.Contains(x.Id) && !x.IsArchived).ToListAsync())
+    {
+        member.IsArchived = true;
+        Audit(db, member, "Archived");
+    }
+    await db.SaveChangesAsync();
     await transaction.CommitAsync(); return Results.Ok(row);
 });
 app.MapPost("/api/vacancies/{id:guid}/restore", async (Guid id, JobFlowDb db) =>
 {
+    await using var transaction = await db.Database.BeginTransactionAsync();
     var row = await db.Vacancies.FindAsync(id) ?? throw new KeyNotFoundException("Vacancy not found.");
-    if (row.IsArchived) { row.IsArchived = false; Audit(db, row, "Restored"); await db.SaveChangesAsync(); }
+    var ids = (await VacancySources.LoadAsync(db, default)).Members(id);
+    foreach (var member in await db.Vacancies.Where(x => ids.Contains(x.Id) && x.IsArchived).ToListAsync())
+    {
+        member.IsArchived = false;
+        Audit(db, member, "Restored");
+    }
+    await db.SaveChangesAsync(); await transaction.CommitAsync();
     return Results.Ok(row);
 });
 app.MapPost("/api/vacancies/{id:guid}/evaluate", async (Guid id, ProfileSelection input, JobFlowDb db) =>
@@ -213,7 +240,7 @@ app.MapPost("/api/vacancies/{id:guid}/evaluate", async (Guid id, ProfileSelectio
     await using var transaction = await db.Database.BeginTransactionAsync();
     var vacancy = await db.Vacancies.FindAsync(id) ?? throw new KeyNotFoundException("Vacancy not found.");
     if (vacancy.IsArchived) return Results.Conflict(new { error = "Вакансия удалена из поиска. Сначала восстановите её." });
-    var profile = await db.Profiles.FindAsync(input.ProfileId) ?? throw new KeyNotFoundException("Profile not found.");
+    var profile = await ProfileAnswers.ForWorkflowAsync(db, input.ProfileId);
     var previous = await db.Set<VacancyEvaluation>().Where(x => x.CandidateProfileId == profile.Id && x.VacancyId == id)
         .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id).FirstOrDefaultAsync();
     if (previous != null && !input.Reevaluate) return Results.Ok(JsonSerializer.Deserialize<JsonElement>(previous.ResultJson));
@@ -236,15 +263,20 @@ app.MapGet("/api/applications", async (JobFlowDb db) =>
 });
 app.MapPost("/api/applications", async (JobApplication input, JobFlowDb db) =>
 {
+    await using var tx = await db.Database.BeginTransactionAsync();
     if (await db.Vacancies.AnyAsync(x => x.Id == input.VacancyId && x.IsArchived))
         return Results.Conflict(new { error = "Нельзя создать отклик на удалённую вакансию. Сначала восстановите её." });
     if (!await (from v in db.ResumeVersions join r in db.Resumes on v.ResumeId equals r.Id
         where v.Id == input.ResumeVersionId && r.CandidateProfileId == input.CandidateProfileId select v).AnyAsync())
         throw new ArgumentException("Resume version must belong to the selected profile.");
-    if(await db.Set<HistoricalApplication>().AnyAsync(x=>x.CandidateProfileId==input.CandidateProfileId&&x.VacancyId==input.VacancyId))throw new ArgumentException("Imported application history exists; do not apply again.");
+    var sources = await VacancySources.LoadAsync(db, default);
+    var ids = sources.Members(input.VacancyId);
+    if (await db.Applications.AnyAsync(x => x.CandidateProfileId == input.CandidateProfileId && ids.Contains(x.VacancyId)) ||
+        await db.Set<HistoricalApplication>().AnyAsync(x => x.CandidateProfileId == input.CandidateProfileId && ids.Contains(x.VacancyId)))
+        return Results.Conflict(new { error = "Отклик на эту вакансию уже есть у выбранного профиля. Проверьте связанные источники и историю." });
     input.IsTest=await (from v in db.Vacancies join p in db.Platforms on v.JobPlatformId equals p.Id where v.Id==input.VacancyId && p.Adapter=="test-form" select v).AnyAsync();
     input.Id = Guid.NewGuid(); input.State = ApplicationState.Discovered; input.Revision = 0;
-    db.Add(input); Audit(db, input, "Created"); await db.SaveChangesAsync(); return Results.Ok(input);
+    db.Add(input); Audit(db, input, "Created"); await db.SaveChangesAsync(); await tx.CommitAsync(); return Results.Ok(input);
 });
 app.MapPost("/api/applications/{id:guid}/transition", async (Guid id, TransitionInput input, JobFlowDb db) =>
 {
@@ -252,16 +284,43 @@ app.MapPost("/api/applications/{id:guid}/transition", async (Guid id, Transition
     if (row.Revision != input.Revision) return Results.Conflict(new { error = "Application changed; refresh first." });
     if (await db.Tasks.AnyAsync(x => x.Kind == "PrepareApplication" && x.VacancyId == row.VacancyId && x.CandidateProfileId == row.CandidateProfileId &&
         (x.RunRequested || x.LeaseUntil > DateTime.UtcNow))) return Results.Conflict(new { error = "Отклик находится на доработке. Дождитесь завершения или остановите задание." });
-    if (input.State is ApplicationState.Submitting or ApplicationState.Submitted or ApplicationState.SubmissionUnknown or ApplicationState.EmployerResponded)
+    if (input.State is ApplicationState.Submitting or ApplicationState.Submitted or ApplicationState.SubmissionUnknown or ApplicationState.EmployerResponded or ApplicationState.AwaitingHumanAction)
         throw new ArgumentException("This transition requires submission evidence. Run the browser workflow or record a manually sent application.");
     if (input.State == ApplicationState.ReadyToSubmit && string.IsNullOrWhiteSpace(row.CoverLetter)) throw new ArgumentException("Prepare a cover letter before review approval.");
     if (input.State == ApplicationState.ReadyToSubmit && await JournalApproval.Pending(db).AnyAsync(x => x.CandidateProfileId == row.CandidateProfileId))
         throw new ArgumentException("Подтвердите импорт истории или отметьте, что старого журнала нет.");
     if(input.State==ApplicationState.ReadyToSubmit && await db.Set<HistoricalApplication>().AnyAsync(x=>x.CandidateProfileId==row.CandidateProfileId&&x.VacancyId==row.VacancyId))throw new ArgumentException("Imported application history blocks resubmission.");
-    var previous = row.State; Workflow.Transition(row, input.State);
+    var previous = row.State;
+    if (input.State == ApplicationState.ReadyToSubmit && await ApplicationDetailsEndpoints.CanResumeApprovedAsync(db, row, default))
+    {
+        row.State = ApplicationState.ReadyToSubmit;
+        row.Revision++;
+    }
+    else Workflow.Transition(row, input.State);
     Audit(db, row, "StateChanged", $"{previous} -> {row.State}"); await db.SaveChangesAsync(); return Results.Ok(row);
 });
-app.MapGet("/api/tasks", async (JobFlowDb db) => await db.Tasks.AsNoTracking().ToListAsync());
+app.MapGet("/api/tasks", async (bool? includeRemoved, JobFlowDb db) =>
+    await db.Tasks.AsNoTracking().Where(x => includeRemoved == true || x.RemovedAt == null).ToListAsync());
+app.MapPost("/api/tasks/remove", async (Guid[] ids, JobFlowDb db, CancellationToken ct) =>
+{
+    if (ids.Length == 0) return Results.BadRequest(new { error = "Выберите задания для удаления." });
+    await using var tx = await db.Database.BeginTransactionAsync(ct);
+    var rows = await db.Tasks.Where(x => ids.Contains(x.Id)).ToListAsync(ct);
+    if (rows.Count != ids.Distinct().Count()) return Results.NotFound(new { error = "Задание не найдено. Обновите список." });
+    var active = rows.FirstOrDefault(x => x.LeaseUntil != null);
+    if (active != null) return Results.Conflict(new { error = $"Задание «{active.Name}» занято. Дождитесь завершения. Ничего не удалено." });
+    foreach (var task in rows.Where(x => x.RemovedAt == null))
+    {
+        task.RemovedAt = DateTime.UtcNow;
+        task.Enabled = false;
+        task.RunRequested = false;
+        task.PrepareOutsideAgeLimit = false;
+        Audit(db, task, "RemovedFromScheduler");
+    }
+    await db.SaveChangesAsync(ct);
+    await tx.CommitAsync(ct);
+    return Results.Ok(new { removed = rows.Count });
+});
 app.MapPost("/api/tasks", async (ScheduledTask input, JobFlowDb db) =>
 {
     Required(input.Name, "Task name");
@@ -272,7 +331,7 @@ app.MapPost("/api/tasks", async (ScheduledTask input, JobFlowDb db) =>
     if (input.IntervalMinutes is < 1 or > 525600) throw new ArgumentException("Interval must be 1–525600 minutes.");
     try { TimeZoneInfo.FindSystemTimeZoneById(input.TimeZone); } catch { throw new ArgumentException("Unknown timezone."); }
     TaskSchedule.Validate(input);
-    input.Id = Guid.NewGuid(); input.RunRequested = false; input.LeaseUntil = null; input.LeaseToken = null; input.NextRunAt = TaskSchedule.Next(input, DateTime.UtcNow);
+    input.Id = Guid.NewGuid(); input.RemovedAt = null; input.RunRequested = false; input.LeaseUntil = null; input.LeaseToken = null; input.NextRunAt = TaskSchedule.Next(input, DateTime.UtcNow);
     db.Add(input); Audit(db, input, "Created"); await db.SaveChangesAsync(); return Results.Ok(input);
 });
 app.MapPut("/api/tasks/{id:guid}", async (Guid id, ScheduledTask input, JobFlowDb db) =>
@@ -281,6 +340,7 @@ app.MapPut("/api/tasks/{id:guid}", async (Guid id, ScheduledTask input, JobFlowD
     Required(input.Name,"Task name");
     if(input.IntervalMinutes is < 1 or > 525600 || input.TimeoutSeconds < 5 || input.TimeoutSeconds > TaskExecutionLimits.MaximumTimeoutSeconds(row.Kind) || input.MaxRetries is < 0 or > 5)throw new ArgumentException($"Interval: 1–525600 minutes; timeout: 5–{TaskExecutionLimits.MaximumTimeoutSeconds(row.Kind)} seconds; retries: 0–5.");
     try { TimeZoneInfo.FindSystemTimeZoneById(input.TimeZone); } catch { throw new ArgumentException("Unknown timezone."); }
+    if(row.RemovedAt != null) return Results.NotFound(new { error = "Задание удалено из планировщика." });
     if(row.Kind!=input.Kind || row.CandidateProfileId!=input.CandidateProfileId || row.IntegrationId!=input.IntegrationId)throw new ArgumentException("Task source cannot change; create a new task.");
     row.Name=input.Name;row.IntervalMinutes=input.IntervalMinutes;row.TimeoutSeconds=input.TimeoutSeconds;row.MaxRetries=input.MaxRetries;row.TimeZone=input.TimeZone;row.Enabled=input.Enabled;
     row.ScheduleKind=input.ScheduleKind;row.LocalTime=input.LocalTime;row.DaysOfWeek=input.DaysOfWeek;
@@ -290,6 +350,7 @@ app.MapPut("/api/tasks/{id:guid}", async (Guid id, ScheduledTask input, JobFlowD
 app.MapPost("/api/tasks/{id:guid}/{action}", async (Guid id, string action, JobFlowDb db) =>
 {
     var row = await db.Tasks.FindAsync(id) ?? throw new KeyNotFoundException("Task not found.");
+    if(row.RemovedAt != null) return Results.NotFound(new { error = "Задание удалено из планировщика." });
     switch (action)
     {
         case "run":
@@ -365,7 +426,7 @@ static void ValidatePlatform(JobPlatform input)
     if (!BrowserSessions.SupportsMode(input.BrowserMode)) throw new ArgumentException("Выберите поддерживаемый режим браузера.");
     if (!Uri.TryCreate(input.Url, UriKind.Absolute, out var url) || url.Scheme is not ("http" or "https") || url.UserInfo.Length > 0)
         throw new ArgumentException("Укажите HTTP(S)-адрес площадки без логина и пароля в ссылке.");
-    if (input.Adapter is not ("search-only" or "test-form" or "headhunter" or "greenhouse" or "browser"))
+    if (input.Adapter is not ("search-only" or "test-form" or "headhunter" or "greenhouse" or "browser" or "aggregator"))
         throw new ArgumentException("Выберите поддерживаемый способ работы с площадкой.");
     input.Name = input.Name.Trim(); input.Url = input.Url.Trim();
 }

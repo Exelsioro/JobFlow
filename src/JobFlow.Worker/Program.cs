@@ -49,6 +49,8 @@ app.MapPost("/cli-check/{operation}", async (string operation, ICliModelCatalog 
 app.MapPost("/shutdown", (IHostApplicationLifetime lifetime) => { lifetime.StopApplication(); return Results.Ok(); });
 if (role == "search")
 {
+    app.MapPost("/inbox/{id:guid}", async (Guid id, IBrowserWorkflowDriver driver, CancellationToken ct) =>
+        Results.Ok(await ((BrowserWorkflowDriver)driver).ReadInboxAsync(id, ct)));
     app.MapRemoteBrowserEndpoints();
     app.MapBrowserDraftEndpoints();
     app.MapGet("/browser-status", async (JobFlowDb db, BrowserSessions sessions) =>

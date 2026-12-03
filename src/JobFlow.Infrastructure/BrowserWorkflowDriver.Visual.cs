@@ -16,12 +16,18 @@ public sealed partial class BrowserWorkflowDriver
         """;
 
     private async Task<BrowserAction> DecideForPageAsync(WorkflowDefinition workflow, string phase, IPage page, PageGuard guard,
-        ObservedPage observed, object task, BrowserAgentMemory memory, CancellationToken ct, Action<string>? referral = null)
+        ObservedPage observed, object task, BrowserAgentMemory memory, CancellationToken ct, Action<string>? referral = null, bool allowVisual = true)
     {
         // Confirmation and submission are never retried with coordinates.
-        if (phase == "confirmation" || memory.SubmissionAttempted || settings.VisualRecoveryLimit == 0)
+        if (!allowVisual || phase == "confirmation" || memory.SubmissionAttempted || settings.VisualRecoveryLimit == 0)
             return await DecideAsync(workflow, phase, observed.Snapshot, task, memory, ct);
         var previous = memory.RecentActions.LastOrDefault();
+        // Pagination and virtual lists can rerender while the model is deciding.
+        // Give the search agent fresh semantic controls before spending more screenshot attempts.
+        if (phase == "search" && (memory.VisualAttempts >= settings.VisualRecoveryLimit || previous?.Outcome is "Rejected" or "ReviewScope" ||
+            previous?.Action.StartsWith("visual-", StringComparison.Ordinal) == true ||
+            observed.Snapshot.LastActionError.Contains("became ambiguous", StringComparison.Ordinal)))
+            return await DecideAsync(workflow, phase, observed.Snapshot, task, memory, ct);
         var stuck = observed.Snapshot.LastActionError.Length > 0 || previous?.Outcome == "Failed" ||
             memory.SameStateVisits >= 2 && previous is { PageChanged: false } && previous.Action is not ("wait" or "collect");
         if (stuck) return await RecoverVisuallyAsync(workflow, phase, page, guard, observed, task, memory, ct, referral);
@@ -47,7 +53,7 @@ public sealed partial class BrowserWorkflowDriver
             var fingerprint = Fingerprint(observed.Snapshot);
             var viewport = await page.EvaluateAsync<int[]>("() => [innerWidth, innerHeight, scrollX, scrollY]");
             var image = await page.ScreenshotAsync(new() { Type = ScreenshotType.Png, Scale = ScreenshotScale.Css,
-                Timeout = settings.ActionTimeoutSeconds * 1000, Mask = [page.Locator("input[type=password]")] });
+                Timeout = settings.ActionTimeoutSeconds * 1000, Mask = [page.Locator("input[type=password]"), .. observed.VisualMasks] });
             var response = await agents.ExecuteAsync(new(workflow.BrowserAgentId!.Value,
                 JsonSerializer.Serialize(new { phase = "visual-" + phase, task, page = observed.Snapshot, memory,
                     viewport = new { width = viewport[0], height = viewport[1] }, workflow.Instructions }, Json),
@@ -105,6 +111,7 @@ public sealed partial class BrowserWorkflowDriver
                     target.Type is "password" or "hidden" or "file" || target.Tag == "IFRAME")
                     return Stop("Визуальная цель требует ручного действия или проверки отправки.");
                 label = target.Label;
+                if (ProfileAnswers.IsPersonalDeclaration(label)) return Stop("Это поле требует личного решения кандидата.");
                 var locator = page.Locator("[data-jobflow-visual-id='" + id + "']");
                 if (action.Action == "fill")
                 {

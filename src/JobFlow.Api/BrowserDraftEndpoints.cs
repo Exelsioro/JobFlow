@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.Json;
+using JobFlow.Application;
 using JobFlow.Domain;
 using JobFlow.Infrastructure;
 using Microsoft.EntityFrameworkCore;
@@ -11,6 +12,26 @@ public static class BrowserDraftEndpoints
 {
     public static void MapBrowserDraftEndpoints(this WebApplication app)
     {
+        app.MapGet("/api/applications/{id:guid}/browser-draft/handoff", (Guid id, Guid token, BrowserSessions sessions) =>
+            Results.Ok(new { live = sessions.HasHumanTab(id, token) }));
+        app.MapPost("/api/applications/{id:guid}/browser-draft/show", async (Guid id, HandoffRequest input, IBrowserWorkflowDriver driver, CancellationToken ct) =>
+            Results.Ok(await ((BrowserWorkflowDriver)driver).OnHumanTabAsync(id, input.Token, async page => { await page.BringToFrontAsync(); return true; }, ct)));
+        app.MapGet("/api/applications/{id:guid}/browser-draft/handoff-screen", async (Guid id, Guid token, IBrowserWorkflowDriver driver, HttpResponse response, CancellationToken ct) =>
+        {
+            response.Headers.CacheControl = "no-store";
+            var bytes = await ((BrowserWorkflowDriver)driver).OnHumanTabAsync(id, token,
+                page => page.ScreenshotAsync(new() { Type = ScreenshotType.Jpeg, Quality = 65, Timeout = 5000 }), ct);
+            return Results.File(bytes, "image/jpeg");
+        });
+        app.MapPost("/api/applications/{id:guid}/browser-draft/handoff-control", async (Guid id, Guid token, RemoteBrowserEndpoints.BrowserControlRequest input,
+            IBrowserWorkflowDriver driver, CancellationToken ct) =>
+        {
+            if (input.Action == "navigate") throw new ArgumentException("Оставьте сохранённую форму открытой.");
+            return Results.Ok(await ((BrowserWorkflowDriver)driver).OnHumanTabAsync(id, token,
+                async page => { await RemoteBrowserEndpoints.ControlAsync(page, input); return true; }, ct));
+        });
+        app.MapPost("/api/applications/{id:guid}/browser-draft/continue", async (Guid id, HandoffRequest input, IBrowserWorkflowDriver driver, CancellationToken ct) =>
+            Results.Ok(new { message = await ((BrowserWorkflowDriver)driver).ContinueHumanActionAsync(id, input.Token, ct) }));
         app.MapGet("/api/applications/{id:guid}/browser-draft/review", async (Guid id, JobFlowDb db, BrowserSessions sessions, HttpContext context, CancellationToken ct) =>
         {
             context.Response.Headers.CacheControl = "no-store";
@@ -101,6 +122,8 @@ public static class BrowserDraftEndpoints
             return Results.Ok(new { filled });
         });
     }
+
+    public sealed record HandoffRequest(Guid Token);
 
     private static async Task<(JobApplication Application, Vacancy Vacancy)> LoadAsync(Guid id, JobFlowDb db, CancellationToken ct)
     {

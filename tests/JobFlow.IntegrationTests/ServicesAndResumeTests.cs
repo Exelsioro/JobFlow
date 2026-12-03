@@ -31,6 +31,34 @@ public class ServicesAndResumeTests
         Assert.True(File.Exists(ResumeAgentService.PathFor(f.Source)));
         Assert.NotEmpty(result.DossierHash);
     }
+    [Theory]
+    [InlineData("trim")]
+    [InlineData("trim-labels")]
+    public async Task ResumeTrimDropsOnlyTheDisputedClaimAndVerifiesTheRemainingDocument(string fault)
+    {
+        await using var f = await ResumeFixture.CreateAsync();
+        f.Agent.Fault = fault;
+        const string priorReview = "The earlier draft narrowed an employer-wide stack to a single project.";
+        await new ResumeAgentService(f.Db, f.Agent).PrepareAsync(f.Workflow, f.Profile, f.Vacancy, f.Application, default, priorReview);
+        var initial = f.Agent.Calls.First(r => r.OutputSchema == ResumeAgentService.AdaptSchema);
+        using var initialInput = JsonDocument.Parse(initial.Input);
+        Assert.Equal(priorReview, initialInput.RootElement.GetProperty("correctionIssues")[0].GetString());
+        Assert.All(f.Agent.Calls.Where(r => r.OutputSchema == ResumeAgentService.VerifySchema), request =>
+        {
+            using var input = JsonDocument.Parse(request.Input);
+            Assert.Equal(priorReview, input.RootElement.GetProperty("previousReview").GetString());
+        });
+        var generated = await f.Db.ResumeVersions.SingleAsync(x => x.Origin == "AgentGenerated");
+        using var draft = JsonDocument.Parse(generated.AdaptationJson);
+        Assert.Equal(2, draft.RootElement.GetProperty("sections")[0].GetProperty("claims").GetArrayLength());
+        Assert.Contains("C# engineer.", generated.ExtractedText);
+        Assert.DoesNotContain("после развёртывания", generated.ExtractedText);
+        Assert.Equal(f.Profile.Name, draft.RootElement.GetProperty("title").GetString());
+        Assert.Equal(fault == "trim-labels" ? "C# engineer" : "Experience", draft.RootElement.GetProperty("sections")[0].GetProperty("heading").GetString());
+        Assert.Single(f.Agent.Calls, c => c.OutputSchema == ResumeAgentService.TrimSchema);
+        Assert.Equal(ResumeAgentService.VerifySchema, f.Agent.Calls.Last().OutputSchema);
+    }
+
     [Fact]
     public async Task SelectionCanChooseUploadedPdfWithoutGeneratingOne()
     {
@@ -43,15 +71,49 @@ public class ServicesAndResumeTests
     [Theory]
     [InlineData("foreign")]
     [InlineData("evidence")]
-    [InlineData("wrong-source")]
+    [InlineData("wrong-source-all")]
+    [InlineData("evidence-remainder-rejected")]
     [InlineData("verification")]
+    [InlineData("invented-heading")]
     public async Task UnsupportedResumeOutputCannotProduceAnApplicationPdf(string fault)
     {
         await using var f = await ResumeFixture.CreateAsync(); f.Agent.Fault = fault;
         await Assert.ThrowsAnyAsync<InvalidOperationException>(() => new ResumeAgentService(f.Db, f.Agent).PrepareAsync(f.Workflow, f.Profile, f.Vacancy, f.Application, default));
         Assert.False(await f.Db.ResumeVersions.AnyAsync(x => x.Origin == "AgentGenerated"));
-        if (fault == "wrong-source")
+        if (fault == "wrong-source-all")
             Assert.DoesNotContain(f.Agent.Calls, call => call.OutputSchema == ResumeAgentService.VerifySchema);
+    }
+
+    [Fact]
+    public async Task SoleUploadedResumeDoesNotInvokeSelectionModel()
+    {
+        await using var f = await ResumeFixture.CreateAsync();
+        var other = await f.Db.ResumeVersions.SingleAsync(v => v.Id != f.Source.Id);
+        other.Origin = "AgentGenerated";
+        f.Workflow.ResumeMode = "select";
+        await f.Db.SaveChangesAsync();
+        await new ResumeAgentService(f.Db, f.Agent).PrepareAsync(f.Workflow, f.Profile, f.Vacancy, f.Application, default);
+        Assert.Equal(f.Source.Id, f.Application.ResumeVersionId);
+        Assert.Empty(f.Agent.Calls);
+    }
+
+    [Theory]
+    [InlineData("evidence-twice")]
+    [InlineData("wrong-source")]
+    public async Task RepeatedCitationFailureDropsOnlyTheInvalidClaimAndRechecksTheRest(string fault)
+    {
+        await using var f = await ResumeFixture.CreateAsync();
+        f.Agent.Fault = fault;
+        await new ResumeAgentService(f.Db, f.Agent).PrepareAsync(f.Workflow, f.Profile, f.Vacancy, f.Application, default);
+        Assert.Equal(2, f.Agent.Calls.Count(call => call.OutputSchema == ResumeAgentService.AdaptSchema));
+        Assert.DoesNotContain(f.Agent.Calls, call => call.OutputSchema == ResumeAgentService.TrimSchema);
+        Assert.Equal(ResumeAgentService.VerifySchema, f.Agent.Calls.Last().OutputSchema);
+        var generated = await f.Db.ResumeVersions.SingleAsync(x => x.Origin == "AgentGenerated");
+        Assert.Contains("C# engineer.", generated.ExtractedText);
+        Assert.Contains("Разработка приложений.", generated.ExtractedText);
+        Assert.DoesNotContain("smoke-тесты", generated.ExtractedText);
+        Assert.True(await f.Db.Audit.AnyAsync(e => e.EntityId == f.Application.Id && e.Action == "ResumeVerificationCompleted" &&
+            e.Details.Contains("\"omittedInvalidEvidence\":[\"1.3\"]")));
     }
     [Fact]
     public async Task DossierProposalDoesNotChangeProfileUntilConfirmedAndCannotBeAppliedTwice()
@@ -84,6 +146,26 @@ public class ServicesAndResumeTests
         Assert.Equal(2, await f.Db.Set<Notification>().CountAsync());
     }
     [Theory]
+    [InlineData("Workflow", "Integration", "monitor")]
+    [InlineData("PrepareApplication", "Integration", "monitor")]
+    [InlineData("Integration", "Workflow", "search")]
+    public async Task OppositeWorkerLeavesDueTaskPendingUntilLeaseReleased(string activeKind, string pendingKind, string role)
+    {
+        await using var f = await ResumeFixture.CreateAsync();
+        var active = new ScheduledTask { CandidateProfileId = f.Profile.Id, Kind = activeKind, LeaseUntil = DateTime.UtcNow.AddMinutes(5) };
+        var pending = new ScheduledTask { CandidateProfileId = f.Profile.Id, Kind = pendingKind, RunRequested = true, NextRunAt = DateTime.UtcNow.AddMinutes(-1) };
+        f.Db.AddRange(active, pending);
+        await f.Db.SaveChangesAsync();
+        var processor = new TaskProcessor(f.Db, role: role);
+        Assert.False(await processor.RunOneAsync(default));
+        Assert.Empty(await f.Db.Runs.ToListAsync());
+        Assert.True(await f.Db.Tasks.AnyAsync(x => x.Id == pending.Id && x.RunRequested && x.FailureCount == 0));
+        active.LeaseUntil = null;
+        await f.Db.SaveChangesAsync();
+        Assert.True(await processor.RunOneAsync(default));
+        Assert.Equal(pending.Id, (await f.Db.Runs.SingleAsync()).ScheduledTaskId);
+    }
+    [Theory]
     [InlineData("daily", "2026-11-17T16:00:00Z", "09:00", "2026-11-17T17:00:00Z")]
     [InlineData("daily", "2026-11-17T18:00:00Z", "09:00", "2026-11-18T17:00:00Z")]
     [InlineData("weekly", "2026-11-21T18:00:00Z", "09:00", "2026-11-23T17:00:00Z")]
@@ -113,8 +195,8 @@ public class ServicesAndResumeTests
         Assert.Null(BrowserWorkflowDriver.ResolvePublicationDate("Updated today", now));
     }
     [Theory]
-    [InlineData("evidence-once",4)]
-    [InlineData("verification-once",5)]
+    [InlineData("evidence-once",3)]
+    [InlineData("verification-once",4)]
     public async Task ResumeCorrectionReceivesPreciseIssuesAndRetainsBothDrafts(string fault,int calls)
     {
         await using var f=await ResumeFixture.CreateAsync();f.Agent.Fault=fault;
@@ -184,27 +266,34 @@ public class ServicesAndResumeTests
             Calls.Add(request); var execution = new AgentExecution { AgentProfileId = id, Status = "Succeeded", TaskInstructions = request.Instructions };
             db.Add(execution); await db.SaveChangesAsync(ct);
             var firstDraft = Calls.Count(x => x.OutputSchema == ResumeAgentService.AdaptSchema) == 1;
-            var invalidQuote = Fault == "evidence" || Fault == "evidence-once" && firstDraft;
-            var unsupportedMeaning = Fault == "verification" || Fault == "verification-once" && firstDraft;
+            var invalidQuote = Fault is "evidence" or "evidence-twice" or "evidence-remainder-rejected" || Fault == "evidence-once" && firstDraft;
+            var unsupportedMeaning = Fault is "verification" or "trim" or "trim-labels" or "invented-heading" || Fault == "verification-once" && firstDraft;
             var output = request.OutputSchema switch
             {
                 ResumeAgentService.SelectionSchema => JsonSerializer.Serialize(new { resumeVersionId = Fault == "foreign" ? Guid.NewGuid() : source, reason = "C# evidence" }),
-                ResumeAgentService.AdaptSchema => JsonSerializer.Serialize(new { title = "Synthetic Candidate", sections = new[] { new
+                ResumeAgentService.AdaptSchema => JsonSerializer.Serialize(new { title = Fault == "trim-labels" ? "Unconfirmed spelling" : "Synthetic Candidate", sections = new[] { new
                     {
-                        heading = "Experience",
+                        heading = Fault == "trim-labels" ? "Unverified role" : "Experience",
                         claims = new[]
                         {
-                            new { text = "C# engineer.", source = "sourceResume", quote = "C# engineer." },
-                            new { text = "Разработка приложений.", source = "dossier", quote = "Разработка приложений." },
+                            new { text = "C# engineer.", source = "sourceResume", quote = Fault is "evidence" or "wrong-source-all" ? "Not in resume" : "C# engineer." },
+                            new { text = "Разработка приложений.", source = "dossier", quote = Fault is "evidence" or "wrong-source-all" ? "Not in dossier" : "Разработка приложений." },
                             new
                             {
                                 text = unsupportedMeaning ? "Внедрил проверки после развёртывания." : "Внедрил smoke-тесты.",
-                                source = Fault == "wrong-source" ? "sourceResume" : "dossier",
+                                source = Fault is "wrong-source" or "wrong-source-all" ? "sourceResume" : "dossier",
                                 quote = invalidQuote ? "Invented employer" : SmokeTestQuote
                             }
                         }
                     } } }),
-                ResumeAgentService.VerifySchema => CheckClaims(request, unsupportedMeaning),
+                ResumeAgentService.TrimSchema => JsonSerializer.Serialize(new {
+                    omit = unsupportedMeaning && Fault != "verification" ? new[] { "1.3" } : Array.Empty<string>(),
+                    useProfileName = Fault == "trim-labels",
+                    headings = Fault is "trim-labels" or "invented-heading"
+                        ? new[] { new { section = 1, text = Fault == "invented-heading" ? "Invented employer" : "C# engineer" } } : [] }),
+                ResumeAgentService.VerifySchema => Fault == "evidence-remainder-rejected"
+                    ? """{"supported":false,"issues":["Remaining draft still overstates the experience"]}"""
+                    : CheckClaims(request, unsupportedMeaning),
                 _ => JsonSerializer.Serialize(new { experience = "C# engineer", skills = "C#, SQL", education = "", languages = "", facts = new[] { "C# engineer" } })
             };
             return new(execution.Id, "Succeeded", output);
@@ -213,7 +302,9 @@ public class ServicesAndResumeTests
         private static string CheckClaims(AgentExecutionRequest request, bool unsupportedMeaning)
         {
             using var input = JsonDocument.Parse(request.Input);
-            var claim = input.RootElement.GetProperty("adapted").GetProperty("sections")[0].GetProperty("claims")[2];
+            var claims = input.RootElement.GetProperty("adapted").GetProperty("sections")[0].GetProperty("claims");
+            if (claims.GetArrayLength() == 2) return """{"supported":true,"issues":[]}""";
+            var claim = claims[2];
             Assert.Equal("dossier", claim.GetProperty("source").GetString());
             Assert.Equal(SmokeTestQuote, claim.GetProperty("quote").GetString());
             Assert.Equal(unsupportedMeaning, claim.GetProperty("text").GetString()!.Contains("после развёртывания"));

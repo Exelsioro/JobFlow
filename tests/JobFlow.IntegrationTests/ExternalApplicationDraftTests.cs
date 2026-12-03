@@ -15,6 +15,40 @@ namespace JobFlow.IntegrationTests;
 
 public class ExternalApplicationDraftTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task VerifiedExternalHandoffNeverRecreatesALostTab(bool closeTab)
+    {
+        await using var f = await Fixture.CreateAsync("link");
+        f.Agent.ExternalBlocked = true;
+        f.Agent.VisualOverride = _ => Task.FromResult(new AgentExecutionResult(Guid.NewGuid(), "Succeeded",
+            """{"action":"blocked","x":0,"y":0,"deltaY":0,"value":"","reason":"A human must check this form"}"""));
+        f.Workflow.Enabled = f.Workflow.SubmitExternalApplications = f.Workflow.AutoSubmit = true;
+        f.Application.State = ApplicationState.ReadyToSubmit;
+        await f.Db.SaveChangesAsync();
+        await using (var owner = await f.Driver.BeginRunAsync(f.Workflow, default))
+            await f.Driver.PrepareExternalDraftAsync(f.Workflow, f.Platform, f.Candidate, f.Vacancy, f.Application, default);
+        var checkpoint = Assert.IsType<HumanActionCheckpoint>(await HumanActionCheckpoint.CurrentAsync(f.Db, f.Application, default));
+        Assert.False(checkpoint.Attempted);
+        f.Agent.ExternalBlocked = false;
+        var loads = f.ExternalLoads;
+        if (closeTab)
+        {
+            await f.Sessions.GetDraftPage(f.Application.Id).CloseAsync();
+            await Assert.ThrowsAsync<InvalidOperationException>(() => f.Driver.ContinueHumanActionAsync(f.Application.Id, checkpoint.Token, default));
+            Assert.Equal(ApplicationState.AwaitingHumanAction, f.Application.State);
+            Assert.False(f.Sessions.HasHumanTab(f.Application.Id, checkpoint.Token));
+        }
+        else
+        {
+            await f.Driver.ContinueHumanActionAsync(f.Application.Id, checkpoint.Token, default);
+            Assert.Equal(ApplicationState.Submitted, f.Application.State);
+        }
+        Assert.Equal(loads, f.ExternalLoads);
+        Assert.Equal(closeTab ? 0 : 1, f.Submissions);
+    }
+
     [Fact]
     public async Task HeadHunterProbeWaitsForDelayedNativeFormWithoutReplayingClickOrSending()
     {
@@ -189,8 +223,28 @@ public class ExternalApplicationDraftTests
         Assert.Empty(await f.Db.Set<ApplicationAttempt>().ToListAsync());
     }
 
+    [Fact]
+    public async Task BrowserInboxReadsRussianStatusBadgeWithoutSendingAnything()
+    {
+        await using var f = await Fixture.CreateAsync("hh-native");
+        var source = new Integration { CandidateProfileId = f.Candidate.Id, JobPlatformId = f.Platform.Id,
+            Enabled = true, Kind = "browser-inbox", Endpoint = "https://hh.ru/applicant/negotiations" };
+        f.Db.AddRange(source, new PlatformAccount { CandidateProfileId = f.Candidate.Id, JobPlatformId = f.Platform.Id,
+            BrowserProfileId = f.Workflow.BrowserProfileId });
+        f.Application.State = ApplicationState.Submitted;
+        await f.Db.SaveChangesAsync();
+        await f.Context.RouteAsync(source.Endpoint, r => r.FulfillAsync(new() { ContentType = "text/html; charset=utf-8",
+            Body = "<main><h1>Отклики и приглашения</h1><div><span>Отказ: не подошли</span><a href='/vacancy/12345'>C# Engineer</a><p>Synthetic Company</p></div></main>" }));
+        await f.Driver.ReadInboxAsync(source.Id, default);
+        Assert.Equal("Rejection", f.Application.ResponseStatus);
+        Assert.Single(await f.Db.Set<EmployerInteraction>().ToListAsync());
+        Assert.Equal(0, f.Writes);
+    }
+
     [Theory]
     [InlineData("link", true, ApplicationState.Submitted, 1)]
+    [InlineData("search-external", true, ApplicationState.Submitted, 1)]
+    [InlineData("board-to-ats", true, ApplicationState.Submitted, 1)]
     [InlineData("no-receipt", false, ApplicationState.SubmissionUnknown, 1)]
     [InlineData("hh", false, ApplicationState.ReadyForReview, 0)]
     public async Task ExternalAutoSubmitRequiresAReceiptAndDoesNotSendThroughAnotherBoard(string entry, bool confirmed,
@@ -199,6 +253,13 @@ public class ExternalApplicationDraftTests
         await using var f = await Fixture.CreateAsync(entry);
         f.Workflow.ApplicationStatusFilter = WorkflowDefinition.ApprovedStatusFilter;
         f.Workflow.VacancySource = "saved";
+        if (entry is "search-external" or "board-to-ats")
+        {
+            f.Workflow.VacancySource = "search";
+            f.Workflow.ApplicationStatusFilter = "pending";
+        }
+        if (entry == "board-to-ats")
+            f.Db.Add(new JobPlatform { Name = "Destination board", Url = "https://destination.example", Adapter = "browser" });
         f.Workflow.AutoSubmit = f.Workflow.SubmitExternalApplications = true;
         f.Application.State = ApplicationState.ReadyToSubmit;
         await f.Db.SaveChangesAsync();
@@ -271,6 +332,7 @@ public class ExternalApplicationDraftTests
         var connection = f.Db.Database.GetDbConnection().ConnectionString;
         builder.Services.AddScoped(_ => new JobFlowDb(new DbContextOptionsBuilder<JobFlowDb>().UseSqlite(connection).Options));
         builder.Services.AddSingleton(f.Sessions);
+        builder.Services.AddSingleton<IBrowserWorkflowDriver>(f.Driver);
         await using var server = builder.Build();
         server.Use(async (context, next) =>
         {
@@ -377,6 +439,8 @@ public class ExternalApplicationDraftTests
             ExternalApplicationDocument Html(string body) => new(200, new() { ["content-type"] = "text/html; charset=utf-8" }, System.Text.Encoding.UTF8.GetBytes(body));
             ExternalApplicationDocument LoadDocument(string url)
             {
+                if (entry == "board-to-ats" && url == "https://destination.example/jobs/77")
+                    return Html("<h1>C# Engineer</h1><p>Synthetic Company</p><p>Published today. Full requirement: C# software development.</p><a href='https://company.example/jobs/1'>Apply</a>");
                 if (url == "https://board.example/redirect")
                     return new(302, new() { ["Location"] = "https://company.example/jobs/1" }, []);
                 if (entry is "hh-native" or "hh-restricted" or "hh-stalled" or "hh-public")
@@ -443,6 +507,7 @@ public class ExternalApplicationDraftTests
                         "redirect" => "<a href='/redirect'>Apply</a>",
                         "native" => "<form><label>Email<input type='email'></label><label>Cover letter<textarea></textarea></label><button>Send application</button></form>",
                         "hh" => "<a href='https://hh.ru/vacancy/12345'>Apply</a>",
+                        "board-to-ats" => "<a href='https://destination.example/jobs/77'>Apply</a>",
                         _ => "<a href='https://company.example/jobs/1'>Apply</a>"
                     };
                     return Html("<h1>C# Engineer</h1><p>Synthetic Company</p><p>Published today. Full requirement: C# software development.</p>" + link);

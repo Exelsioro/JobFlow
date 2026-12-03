@@ -10,12 +10,12 @@ public sealed record LetterDraft(string Letter, FactCitation[] Citations);
 
 public static class LetterEvidence
 {
-    public static CandidateFact[] Facts(CandidateProfile profile)
+    public static CandidateFact[] Facts(CandidateProfile profile, string russianName = "")
     {
         var fields = new[] { (nameof(profile.Name), profile.Name), (nameof(profile.Email), profile.Email),
             (nameof(profile.Experience), profile.Experience), (nameof(profile.Skills), profile.Skills),
             (nameof(profile.Education), profile.Education), (nameof(profile.Languages), profile.Languages),
-            (nameof(profile.Dossier), profile.Dossier) };
+            (nameof(profile.Dossier), profile.Dossier), ("RussianCoverLetterName", russianName) };
         return fields.SelectMany(field => field.Item2.Split(['\r', '\n'], StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
             .Select(text => new CandidateFact(Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(field.Item1 + "\n" + text))), field.Item1, text)))
             .DistinctBy(x => x.Id).ToArray();

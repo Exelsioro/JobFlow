@@ -5,15 +5,15 @@ header { display: flex; align-items: baseline; gap: 12px; margin-bottom: 18px; }
 h2 { margin: 0; font-size: 21px; }
 .count { color: var(--accent); font-weight: 650; font-variant-numeric: tabular-nums; }
 .queue-filters { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 18px; }
-.queue-filters button { background: #eff3ee; color: #274737; font-size: 13px; padding: 6px 10px; }
-.queue-filters button:hover { background: #dce9df; }
+.queue-filters button { background: var(--subtle); color: var(--positive-ink); font-size: 13px; padding: 6px 10px; }
+.queue-filters button:hover { background: var(--hover); }
 .queue-row, .run { text-decoration: none; color: var(--ink); border-top: 1px solid var(--line); overflow-wrap: anywhere; }
 .queue-row { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 16px; padding: 16px 0; }
 .queue-row strong, .run strong { display: block; font-size: 15px; }
 .queue-row small, .run small { display: block; margin-top: 4px; }
 .queue-row:hover strong, .run:hover strong { text-decoration: underline; }
-.reason { color: #53665a; font-size: 12px; text-align: right; }
-.reason[data-state=Blocked], .reason[data-state=SubmissionUnknown] { color: #864b15; }
+.reason { color: var(--muted); font-size: 12px; text-align: right; }
+.reason[data-state=Blocked], .reason[data-state=SubmissionUnknown] { color: var(--warning-ink); }
 .run { display: grid; gap: 4px; padding: 13px 0; }
 .run span { color: var(--muted); font-size: 13px; }
 .list-link { display: inline-flex; align-items: center; min-height: 44px; padding: 0; background: transparent; font-size: 14px; font-weight: 650; color: var(--accent); text-decoration: underline; }

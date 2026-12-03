@@ -8,6 +8,8 @@ using Microsoft.EntityFrameworkCore;
 namespace JobFlow.Api;
 public static class ServiceEndpoints
 {
+    public sealed record FeedEvent(long Sequence, Guid Id, Guid? CandidateProfileId, string Kind, string Title, string Message,
+        DateTime CreatedAt, Guid? ApplicationId, string? EventType, string? RunStatus, Guid? FeedbackId);
     public static void MapServiceEndpoints(this WebApplication app)
     {
         app.MapGet("/api/services", async (JobFlowDb db) =>
@@ -59,6 +61,30 @@ public static class ServiceEndpoints
             return Results.Ok(new { action, role });
         });
         app.MapGet("/api/notifications", async (JobFlowDb db, CancellationToken ct) => await NotificationQueries.ReadAsync(db, ct));
+        app.MapGet("/api/notifications/feed", async (long? after, int? limit, string? kind, Guid? candidateProfileId,
+            JobFlowDb db, CancellationToken ct) =>
+        {
+            var cursor = after ?? 0;
+            var size = limit ?? 50;
+            if (cursor < 0 || size is < 1 or > 100) throw new ArgumentException("after >= 0; limit: 1–100.");
+            var events = await db.Database.SqlQuery<FeedEvent>($"""
+                SELECT f.Sequence, n.Id, n.CandidateProfileId, n.Kind, n.Title, n.Message, n.CreatedAt,
+                       a.Id AS ApplicationId,
+                       CASE WHEN feedback.Category IN ('Rejection', 'Invitation') THEN feedback.Category
+                            WHEN task.Kind IN ('Workflow', 'Integration') AND run.FinishedAt IS NOT NULL THEN task.Kind || 'Finished'
+                       END AS EventType, run.Status AS RunStatus, feedback.Id AS FeedbackId
+                FROM NotificationFeed f JOIN Notification n ON n.Id=f.NotificationId
+                LEFT JOIN Applications a ON a.Id=n.RelatedId
+                LEFT JOIN FeedbackEvent feedback ON feedback.Id=n.RelatedId
+                LEFT JOIN Runs run ON run.Id=n.RelatedId
+                LEFT JOIN Tasks task ON task.Id=run.ScheduledTaskId
+                WHERE f.Sequence>{cursor} AND ({kind == null} OR n.Kind={kind ?? ""})
+                  AND ({candidateProfileId == null} OR n.CandidateProfileId={candidateProfileId ?? Guid.Empty})
+                ORDER BY f.Sequence LIMIT {size + 1}
+                """).ToListAsync(ct);
+            var page = events.Take(size).ToArray();
+            return Results.Ok(new { events = page, nextCursor = page.LastOrDefault()?.Sequence ?? cursor, hasMore = events.Count > size });
+        });
         app.MapGet("/api/generated-resumes", async (JobFlowDb db) => await (from v in db.ResumeVersions join r in db.Resumes on v.ResumeId equals r.Id
             where v.Origin == "AgentGenerated" orderby v.CreatedAt descending
             select new { v.Id, versionId = v.Id, r.CandidateProfileId, v.OriginalName, v.SourceResumeVersionId, v.VacancyId, v.AgentExecutionId, v.CreatedAt, v.AdaptationJson }).ToListAsync());
@@ -118,6 +144,7 @@ public static class ServiceEndpoints
             using var http = HostClient("search");
             // A saved visible Chromium profile can take over 40 s to start on low-memory PCs.
             if (controls && parts[3] == "open") http.Timeout = TimeSpan.FromSeconds(120);
+            if (draft && parts[4] == "continue") http.Timeout = TimeSpan.FromMinutes(30);
             try
             {
                 using var request = new HttpRequestMessage(new HttpMethod(context.Request.Method), list ? "/browser-status" : path + context.Request.QueryString);

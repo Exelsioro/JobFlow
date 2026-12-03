@@ -21,13 +21,17 @@ public sealed class PlatformStatusCheck(JobFlowDb db)
             .ToDictionary(g => g.Key, g => g.OrderByDescending(x => x.ObservedAt).First());
         var applications = await (from application in db.Applications
             join vacancy in db.Vacancies on application.VacancyId equals vacancy.Id
-            where application.CandidateProfileId == source.CandidateProfileId &&
-                  vacancy.JobPlatformId == source.JobPlatformId && !application.IsTest
-            select new { App = application, vacancy.ExternalId }).ToListAsync(ct);
+            where application.CandidateProfileId == source.CandidateProfileId && !application.IsTest
+            select new { App = application, vacancy.JobPlatformId, vacancy.ExternalId }).ToListAsync(ct);
+        var sources = await VacancySources.LoadAsync(db, ct);
+        var platformUrl = await db.Platforms.Where(x => x.Id == source.JobPlatformId).Select(x => x.Url).SingleOrDefaultAsync(ct);
         var count = 0;
         foreach (var entry in applications)
         {
-            if (!latest.TryGetValue(entry.ExternalId, out var status) || status.ObservedAt < entry.App.CreatedAt ||
+            var ids = sources.PlatformExternalIds(entry.App.VacancyId, platformUrl);
+            if (entry.JobPlatformId == source.JobPlatformId) ids.Add(entry.ExternalId);
+            var status = ids.Where(latest.ContainsKey).Select(id => latest[id]).OrderByDescending(x => x.ObservedAt).FirstOrDefault();
+            if (status == null || status.ObservedAt < entry.App.CreatedAt ||
                 entry.App.ResponseStatusAt >= status.ObservedAt) continue;
             FeedbackProcessing.UpdateStatus(entry.App, status.Status, status.ObservedAt);
             db.Audit.Add(new AuditEvent

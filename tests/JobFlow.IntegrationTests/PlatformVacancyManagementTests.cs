@@ -11,6 +11,124 @@ namespace JobFlow.IntegrationTests;
 
 public class PlatformVacancyManagementTests
 {
+    [Fact]
+    public async Task BrowserInboxMatchesOriginalLinkWithoutCreatingAnotherApplicationOrRepeatingAReply()
+    {
+        await using var f = await Fixture.CreateAsync();
+        f.Vacancy.Url = "https://aggregator.invalid/posting/abc";
+        var app = new JobApplication { CandidateProfileId = f.Profile.Id, VacancyId = f.Vacancy.Id,
+            State = ApplicationState.Submitted, ResumeVersionId = f.Version.Id };
+        var source = new Integration { CandidateProfileId = f.Profile.Id, JobPlatformId = f.Platform.Id, Kind = "browser-inbox" };
+        const string original = "https://hh.ru/vacancy/123";
+        f.Db.AddRange(source, app, new AuditEvent { EntityId = app.Id, Action = VacancySources.OriginalLink, Details = original });
+        await f.Db.SaveChangesAsync();
+        BrowserWorkflowDriver.InboxRow[] rows = [new([original + "?from=inbox"], "Приглашение", "Ждём на интервью."),
+            new(["https://hh.ru/vacancy/999"], "Отказ", "")];
+        Assert.Equal(1, await BrowserWorkflowDriver.RecordInboxRowsAsync(f.Db, source, rows, default));
+        Assert.Equal(0, await BrowserWorkflowDriver.RecordInboxRowsAsync(f.Db, source, rows, default));
+        Assert.Equal(ApplicationState.EmployerResponded, app.State);
+        Assert.Equal("Invitation", app.ResponseStatus);
+        Assert.Single(await f.Db.Set<EmployerInteraction>().ToListAsync());
+    }
+
+    [Fact]
+    public async Task ConfirmedAnswersStayWithTheirProfileAndNeverSaveADeclaration()
+    {
+        await using var f = await Fixture.CreateAsync();
+        var other = new CandidateProfile { UserId = f.Profile.UserId };
+        f.Db.Add(other);
+        await f.Db.SaveChangesAsync();
+        var api = "/api/profile-answers";
+        var fact = new ProfileAnswer { CandidateProfileId = f.Profile.Id, Question = "Сколько лет опыта на C#?", Answer = "Семь лет разработки на C#; учёба отдельно." };
+        var created = await f.Client.PostAsJsonAsync(api, fact);
+        created.EnsureSuccessStatusCode();
+        var saved = (await created.Content.ReadFromJsonAsync<ProfileAnswer>())!;
+        fact.Question = "  СКОЛЬКО   ЛЕТ опыта на C#  ";
+        Assert.Equal(HttpStatusCode.Conflict, (await f.Client.PostAsJsonAsync(api, fact)).StatusCode);
+        Assert.Contains(saved.Answer, (await ProfileAnswers.ForWorkflowAsync(f.Db, f.Profile.Id)).Dossier);
+        Assert.DoesNotContain(saved.Answer, (await ProfileAnswers.ForWorkflowAsync(f.Db, other.Id)).Dossier);
+        Assert.DoesNotContain(saved.Answer, (await f.Db.Profiles.AsNoTracking().SingleAsync(x => x.Id == f.Profile.Id)).Dossier);
+        fact.Question = "Подтверждаете достоверность сведений?";
+        Assert.Equal(HttpStatusCode.BadRequest, (await f.Client.PostAsJsonAsync(api, fact)).StatusCode);
+        Assert.NotEqual(ProfileAnswers.Key("Опыт C#?"), ProfileAnswers.Key("Опыт C++?"));
+        saved.Answer = "Исправленный ответ";
+        (await f.Client.PutAsJsonAsync(api + "/" + saved.Id, saved)).EnsureSuccessStatusCode();
+        Assert.Equal(HttpStatusCode.Conflict, (await f.Client.PutAsJsonAsync(api + "/" + saved.Id, saved)).StatusCode);
+        (await f.Client.DeleteAsync($"{api}/{saved.Id}?profileId={f.Profile.Id}&revision=1")).EnsureSuccessStatusCode();
+        Assert.DoesNotContain(saved.Answer, (await ProfileAnswers.ForWorkflowAsync(f.Db, f.Profile.Id)).Dossier);
+    }
+
+    [Fact]
+    public void LinkedInSelectedJobIsIdentityNotTracking()
+    {
+        var direct = "https://www.linkedin.com/jobs/view/backend-dev-123/?currentJobId=456";
+        var selected = "https://by.linkedin.com/jobs/search/?keywords=C%23&currentJobId=123";
+        Assert.Equal(VacancyIdentity.CanonicalUrl(direct), VacancyIdentity.CanonicalUrl(selected));
+        Assert.NotEqual(VacancyIdentity.CanonicalUrl(direct), VacancyIdentity.CanonicalUrl(selected.Replace("123","124")));
+        Assert.NotEqual(VacancyIdentity.CanonicalUrl(selected), VacancyIdentity.CanonicalUrl(selected.Replace("linkedin.com","linkedin.com.invalid")));
+        Assert.Null(VacancySources.PostingUrl("https://example.invalid/apply?token=123"));
+        Assert.Null(VacancySources.PostingUrl("https://www.linkedin.com/jobs/search/?keywords=123"));
+    }
+
+    [Fact]
+    public async Task RoutedApplicationKeepsItsIdAndBothSourceLinksWhenContinuedOnOriginal()
+    {
+        await using var f = await Fixture.CreateAsync();
+        f.Vacancy.Url = "https://aggregator.invalid/roles/abc";
+        var original = new Vacancy { JobPlatformId = f.Platform.Id, ExternalId = "123", Url = "https://hh.ru/vacancy/123" };
+        var workflow = new WorkflowDefinition { CandidateProfileId = f.Profile.Id, JobPlatformId = f.Platform.Id, ResumeVersionId = f.Version.Id };
+        var app = new JobApplication { CandidateProfileId = f.Profile.Id, VacancyId = f.Vacancy.Id, ResumeVersionId = f.Version.Id, State = ApplicationState.ReadyForReview };
+        var draft = new ExternalApplicationDraft(app.Id, Guid.NewGuid(), f.Vacancy.Url, original.Url, false, "", [], "", 0, "", DateTime.UtcNow)
+            { Outcome = "Routed", RoutedPlatform = "hh.ru" };
+        f.Db.AddRange(original, app, workflow, new AuditEvent { EntityId = app.Id, Action = ExternalApplicationDraft.AuditAction, Details = System.Text.Json.JsonSerializer.Serialize(draft) });
+        await f.Db.SaveChangesAsync();
+        Assert.True(await VacancySources.ContinueReferralAsync(f.Db, app, original, workflow, default));
+        await f.Db.SaveChangesAsync();
+        var continued = await f.Db.Applications.AsNoTracking().SingleAsync();
+        Assert.Equal(app.Id, continued.Id);
+        Assert.Equal(original.Id, continued.VacancyId);
+        Assert.Equal(ApplicationState.Discovered, continued.State);
+        Assert.Null(await ExternalApplicationDraft.ReadAsync(f.Db, app.Id));
+        var sources = await VacancySources.LoadAsync(f.Db, default);
+        Assert.Contains(f.Vacancy.Id, sources.Members(original.Id));
+    }
+
+    [Fact]
+    public async Task OriginalAndAggregatorShareLinksAndAnAttemptBlocksBothRoutes()
+    {
+        await using var f = await Fixture.CreateAsync();
+        f.Vacancy.Url = "https://aggregator.invalid/posting/a";
+        var original = new Vacancy { JobPlatformId = f.Platform.Id, ExternalId = "original", Url = "https://job-boards.greenhouse.io/acme/jobs/123" };
+        var app = new JobApplication { CandidateProfileId = f.Profile.Id, VacancyId = f.Vacancy.Id, ResumeVersionId = f.Version.Id, State = ApplicationState.Blocked };
+        f.Db.AddRange(original, app, new AuditEvent { EntityId = app.Id, Action = VacancySources.OriginalLink, Details = "https://boards.greenhouse.io/acme/jobs/123?gh_src=aggregator" });
+        await f.Db.SaveChangesAsync();
+        var cards = (await f.Client.GetFromJsonAsync<Vacancy[]>("/api/vacancies"))!;
+        Assert.Single(cards.Select(x => x.GroupId).Distinct());
+        Assert.All(cards, card => Assert.Equal(2, card.SourceUrls.Length));
+        var second = new JobApplication { CandidateProfileId = f.Profile.Id, VacancyId = original.Id, ResumeVersionId = f.Version.Id, State = ApplicationState.ReadyToSubmit };
+        Assert.Equal(HttpStatusCode.Conflict, (await f.Client.PostAsJsonAsync("/api/applications", second)).StatusCode);
+
+        // Simulate two legacy rows and a competing submission while the second form is open.
+        f.Db.Add(second);
+        f.Version.StorageKey = "test.pdf";
+        await f.Db.SaveChangesAsync();
+        System.IO.Directory.CreateDirectory(Path.Combine(f.Directory, "resumes"));
+        await File.WriteAllTextAsync(Path.Combine(f.Directory, "resumes", f.Version.StorageKey), "synthetic resume");
+        bool clicked = false;
+        var workflow = new WorkflowDefinition { ExecutionMode = "browser", AutoSubmit = true };
+        await Assert.ThrowsAsync<InvalidOperationException>(() => new BrowserSubmissionService(f.Db, null!).SubmitAsync(workflow, second, f.Platform, f.Profile, original, default,
+            async claim =>
+            {
+                f.Db.Add(new ApplicationAttempt { JobApplicationId = app.Id, IdempotencyKey = "previous-legacy-key" });
+                await f.Db.SaveChangesAsync();
+                await claim();
+                clicked = true;
+                return new(true, "unexpected");
+            }));
+        Assert.False(clicked);
+        Assert.Single(await f.Db.Set<ApplicationAttempt>().ToListAsync());
+    }
+
     [Theory]
     [InlineData("Workflow", 7200, true)]
     [InlineData("Workflow", 21600, true)]

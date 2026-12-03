@@ -7,7 +7,10 @@ public sealed class JobSearchWorkflow(JobFlowDb db, IAgentExecutor agents, IBrow
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     public async Task<WorkflowRun> RunAsync(Guid definitionId, CancellationToken ct) => await RunAsync(definitionId, ct, null, false);
-    public async Task<WorkflowRun> RunAsync(Guid definitionId, CancellationToken ct, Guid? targetVacancyId, bool preparationOnly, bool outsideAgeLimit = false)
+    public Task<WorkflowRun> RunAsync(Guid definitionId, CancellationToken ct, Guid? targetVacancyId, bool preparationOnly, bool outsideAgeLimit = false) =>
+        RunAsync(definitionId, ct, targetVacancyId, preparationOnly, outsideAgeLimit, false);
+
+    public async Task<WorkflowRun> RunAsync(Guid definitionId, CancellationToken ct, Guid? targetVacancyId, bool preparationOnly, bool outsideAgeLimit, bool recoverInterrupted)
     {
         var definition = await db.Set<WorkflowDefinition>().AsNoTracking().SingleAsync(x => x.Id == definitionId, ct);
         if (preparationOnly != targetVacancyId.HasValue) throw new ArgumentException("Подготовка одного отклика требует конкретную вакансию и запрещает отправку.");
@@ -27,16 +30,24 @@ public sealed class JobSearchWorkflow(JobFlowDb db, IAgentExecutor agents, IBrow
             definition.MaxApplicationsPerRun = 1; definition.MaxVacancyChecksPerRun = 1;
         }
         var now = DateTime.UtcNow; var token = Guid.NewGuid().ToString("N");
+        var platformIds = definition.SelectedPlatforms();
+        var settings = new { definition.ExecutionMode, definition.VacancySource, definition.ApplicationStatusFilter, definition.EvaluationResultFilter, definition.AutoSubmit, definition.ResumeMode, definition.FreshnessDays, outsideAgeLimit, definition.MaxApplicationsPerRun, definition.MaxVacancyChecksPerRun, definition.MaxVacanciesPerPlatform, definition.MaxBrowserSteps, platformIds };
+        var checkpoint = recoverInterrupted && !preparationOnly && !approvedOnly && definition.ExecutionMode == "browser"
+            ? await ReadCheckpointAsync(definition, JsonSerializer.SerializeToElement(settings, Json), ct) : null;
         var timeoutSeconds = await db.Tasks.Where(x => x.WorkflowDefinitionId == definitionId)
             .Select(x => (int?)x.TimeoutSeconds).MaxAsync(ct) ?? TaskExecutionLimits.DefaultBrowserWorkflowTimeoutSeconds;
         var leaseUntil = now + TaskExecutionLimits.LeaseDuration(timeoutSeconds);
-        if (await db.Set<WorkflowDefinition>().Where(x => x.Id == definitionId && (x.LeaseUntil == null || x.LeaseUntil < now))
+        if (await db.Set<WorkflowDefinition>().Where(x => x.Id == definitionId && (x.LeaseUntil == null || x.LeaseUntil < now) &&
+                !db.Tasks.Any(task => task.Kind == "Integration" && task.LeaseUntil >= now))
             .ExecuteUpdateAsync(s => s.SetProperty(x => x.LeaseUntil, leaseUntil).SetProperty(x => x.LeaseToken, token), ct) != 1)
-            throw new InvalidOperationException("Workflow is already running.");
-        await db.Set<WorkflowRun>().Where(x => x.WorkflowDefinitionId == definitionId && x.Status == "Running")
+            throw new InvalidOperationException("Workflow or integration monitoring is already running.");
+        var resumedId = checkpoint?.Run.Id ?? Guid.Empty;
+        await db.Set<WorkflowRun>().Where(x => x.WorkflowDefinitionId == definitionId && x.Status == "Running" && x.Id != resumedId)
             .ExecuteUpdateAsync(s => s.SetProperty(x => x.Status, "Interrupted").SetProperty(x => x.FinishedAt, now), ct);
-        var run = new WorkflowRun { WorkflowDefinitionId = definitionId, CandidateProfileId = definition.CandidateProfileId, TargetVacancyId = targetVacancyId, PreparationOnly = preparationOnly };
-        db.Add(run); await db.SaveChangesAsync(ct);
+        var run = checkpoint?.Run ?? new WorkflowRun { WorkflowDefinitionId = definitionId, CandidateProfileId = definition.CandidateProfileId, TargetVacancyId = targetVacancyId, PreparationOnly = preparationOnly };
+        if (checkpoint == null) { db.Add(run); await db.SaveChangesAsync(ct); }
+        else { run.Status = "Running"; run.FinishedAt = null; await db.SaveChangesAsync(ct); }
+        using var usage = WorkflowUsage.Begin(run.Id);
         IAsyncDisposable? browserRun = null;
         try
         {
@@ -44,37 +55,36 @@ public sealed class JobSearchWorkflow(JobFlowDb db, IAgentExecutor agents, IBrow
                 throw new InvalidOperationException("Browser workflows must run through the API browser host.");
             if (definition.ExecutionMode == "browser") browserRun = await browser!.BeginRunAsync(definition, ct);
             await ReconcileInterruptedSubmissionsAsync(definition, ct);
-            var platformIds = definition.SelectedPlatforms();
             var platforms = await db.Platforms.Where(x => platformIds.Contains(x.Id)).ToDictionaryAsync(x => x.Id, ct);
-            var profile = await db.Profiles.SingleAsync(x => x.Id == definition.CandidateProfileId, ct);
+            var profile = await db.Profiles.AsNoTracking().SingleAsync(x => x.Id == definition.CandidateProfileId, ct);
+            var facts = new[] { profile.Experience, profile.Skills, profile.Education, profile.Languages, profile.Dossier }.Where(x => !string.IsNullOrWhiteSpace(x)).ToArray();
+            var confirmedQuestions = await ProfileAnswers.AddConfirmedFactsAsync(db, profile, ct);
             var duplicateReasons = approvedOnly ? await ApprovedApplicationDuplicates.CheckAsync(db, profile.Id, ct) : new Dictionary<Guid, string>();
-            var discoveryFailures = new List<string>();
-            var failureDetails = new List<string>();
-            var technicalDetails = new List<string>();
-            var discoveredIds = new HashSet<Guid>();
-            var discoveryOrder = new Dictionary<Guid, int>();
+            var discoveryFailures = checkpoint?.FailedSources.Select(id => platforms[id].Name).ToList() ?? [];
+            void RecordReview(string detail) => run.AttentionDetails = AppendDetail(run.AttentionDetails, detail, 8000);
+            var discoveredIds = checkpoint?.Discovered.ToHashSet() ?? [];
+            var discoveryOrder = (checkpoint?.Discovered ?? []).Select((id, index) => (id, index)).ToDictionary(x => x.id, x => x.index);
             void Trace(string action, object details) => db.Audit.Add(new AuditEvent { EntityId = run.Id, EntityType = nameof(WorkflowRun),
-                Action = action, Details = JsonSerializer.Serialize(new { runId = run.Id, workflowId = definitionId, stage = run.Stage, details }, Json) });
-            Trace("WorkflowStarted", new { definition.ExecutionMode, definition.VacancySource, definition.ApplicationStatusFilter, definition.EvaluationResultFilter, definition.AutoSubmit, definition.ResumeMode, definition.FreshnessDays, outsideAgeLimit, definition.MaxApplicationsPerRun, definition.MaxVacancyChecksPerRun, definition.MaxVacanciesPerPlatform, definition.MaxBrowserSteps, platformIds });
+                Action = action, Details = JsonSerializer.Serialize(new { runId = run.Id, workflowId = definitionId, revision = definition.Revision, checkpointVersion = 2, stage = run.Stage, details }, Json) });
+            if (checkpoint == null) Trace("WorkflowStarted", settings);
+            else Trace("WorkflowResumedAfterRestart", new { run.Checked, run.Prepared, unfinishedChecks = checkpoint.Unfinished.Count, remainingChecks = Math.Max(0, definition.MaxVacancyChecksPerRun - run.Checked) });
             using var http = integrationHandler == null ? PlatformDiscovery.CreateClient() : new HttpClient(integrationHandler, false);
             async Task<bool> DiscoverPlatformAsync(Guid id)
             {
                 run.Stage = "Discovery";
                 var platform = platforms[id];
-                if (definition.ExecutionMode != "browser" && platform.Adapter == "search-only") return true;
+                if (definition.ExecutionMode != "browser" && platform.Adapter is "search-only" or "aggregator") return true;
                 try
                 {
                     if (definition.ExecutionMode == "browser")
                     {
                         var found = await browser!.DiscoverAsync(definition, platform, profile, ct);
-                        foreach (var vacancy in found.DistinctBy(x => x.ExternalId))
+                        var saved = await VacancySources.ReconcileDiscoveryAsync(db, platform.Id, found, ct);
+                        foreach (var vacancy in saved.Values.DistinctBy(x => x.Id))
                         {
-                            var existing = await db.Vacancies.SingleOrDefaultAsync(x => x.JobPlatformId == platform.Id && x.ExternalId == vacancy.ExternalId, ct);
-                            if (existing == null) db.Add(vacancy);
-                            else { existing.Title = vacancy.Title; existing.Employer = vacancy.Employer; existing.Url = vacancy.Url; existing.Description = vacancy.Description; }
-                            discoveredIds.Add(existing?.Id ?? vacancy.Id);
-                            discoveryOrder.TryAdd(existing?.Id ?? vacancy.Id, discoveryOrder.Count);
-                            Trace("WorkflowVacancyDiscovered", new { vacancyId = existing?.Id ?? vacancy.Id, platformId = id, vacancy.ExternalId, vacancy.Title, vacancy.Url });
+                            discoveredIds.Add(vacancy.Id);
+                            discoveryOrder.TryAdd(vacancy.Id, discoveryOrder.Count);
+                            Trace("WorkflowVacancyDiscovered", new { vacancyId = vacancy.Id, platformId = id, vacancy.ExternalId, vacancy.Title, vacancy.Url });
                         }
                         Trace("WorkflowDiscoveryCompleted", new { platformId = id, count = found.DistinctBy(x => x.ExternalId).Count() });
                         run.Discovered += found.DistinctBy(x => x.ExternalId).Count();
@@ -89,7 +99,7 @@ public sealed class JobSearchWorkflow(JobFlowDb db, IAgentExecutor agents, IBrow
                 {
                     discoveryFailures.Add(platform.Name);
                     run.Errors++;
-                    failureDetails.Add(platform.Name + ": " + ex.Message);
+                    run.Error = AppendDetail(run.Error, platform.Name + ": " + ex.Message, 4000);
                     Trace("WorkflowDiscoveryFailed", new { platformId = id, reason = ex.Message });
                     await db.SaveChangesAsync(ct);
                     return false;
@@ -108,10 +118,10 @@ public sealed class JobSearchWorkflow(JobFlowDb db, IAgentExecutor agents, IBrow
 
             var rules = JsonSerializer.Deserialize<SearchRules>(definition.RulesJson, Json) ?? new();
             if (outsideAgeLimit) rules = rules with { MaxAgeDays = null };
-            var facts = new[] { profile.Experience, profile.Skills, profile.Education, profile.Languages, profile.Dossier }.Where(x => !string.IsNullOrWhiteSpace(x)).ToArray();
-            var completedApplications = 0;
-            var priorApplications = await db.Applications.Where(x => x.CandidateProfileId == profile.Id).ToDictionaryAsync(x => x.VacancyId, ct);
-            var priorEvaluations = (await db.Set<VacancyEvaluation>().AsNoTracking().Where(x => x.CandidateProfileId == profile.Id)
+            var completedApplications = run.Prepared;
+            var priorApplications = definition.ApplicationStatusFilter == "pending" ? null :
+                await db.Applications.AsNoTracking().Where(x => x.CandidateProfileId == profile.Id).ToDictionaryAsync(x => x.VacancyId, ct);
+            var priorEvaluations = definition.EvaluationResultFilter == "all" ? null : (await db.Set<VacancyEvaluation>().AsNoTracking().Where(x => x.CandidateProfileId == profile.Id)
                 .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id).ToListAsync(ct))
                 .GroupBy(x => x.VacancyId).ToDictionary(x => x.Key, x => x.First());
             var offset = definition.ExecutionMode == "browser" ? await db.Set<WorkflowRun>().CountAsync(x => x.WorkflowDefinitionId == definitionId && x.Id != run.Id, ct) % platformIds.Length : 0;
@@ -120,7 +130,12 @@ public sealed class JobSearchWorkflow(JobFlowDb db, IAgentExecutor agents, IBrow
             // Search every source before spending the preparation budget. Preserve observed result order.
             foreach (var platformId in visitIds)
             {
-                if (definition.VacancySource != "saved" && !await DiscoverPlatformAsync(platformId) && definition.VacancySource == "search") continue;
+                if (definition.VacancySource != "saved")
+                {
+                    if (checkpoint?.FailedSources.Contains(platformId) == true && definition.VacancySource == "search") continue;
+                    if (checkpoint?.AttemptedSources.Contains(platformId) != true &&
+                        !await DiscoverPlatformAsync(platformId) && definition.VacancySource == "search") continue;
+                }
                 if (approvedOnly)
                 {
                     run.Stage = "SavedVacancies";
@@ -145,7 +160,10 @@ public sealed class JobSearchWorkflow(JobFlowDb db, IAgentExecutor agents, IBrow
                              a.State == ApplicationState.Drafting || a.State == ApplicationState.Blocked || a.State == ApplicationState.Skipped))))
                         .OrderBy(v => db.Applications.Any(a => a.CandidateProfileId == profile.Id && a.VacancyId == v.Id))
                         .ThenBy(v => v.CreatedAt).ThenBy(v => v.Id).ToListAsync(ct);
-                    var selected = pending.Where(v => MatchesQueueFilters(definition, priorApplications.GetValueOrDefault(v.Id), priorEvaluations.GetValueOrDefault(v.Id))).ToArray();
+                    var (processed, _) = await VacancySources.ProcessedForCandidateAsync(db, profile.Id, ct);
+                    var selected = pending.Where(v => !processed.Contains(v.Id) && checkpoint?.Completed.Contains(v.Id) != true &&
+                            MatchesQueueFilters(definition, priorApplications?.GetValueOrDefault(v.Id), priorEvaluations?.GetValueOrDefault(v.Id)))
+                        .OrderByDescending(v => checkpoint?.Unfinished.Contains(v.Id) == true).ToArray();
                     queues.Add(new(selected));
                     Trace("WorkflowSavedQueueLoaded", new { platformId, count = selected.Length, excludedByFilters = pending.Count - selected.Length });
                 }
@@ -153,10 +171,16 @@ public sealed class JobSearchWorkflow(JobFlowDb db, IAgentExecutor agents, IBrow
                 {
                     var vacancies = await db.Vacancies.Where(x => x.JobPlatformId == platformId && !x.IsArchived)
                         .OrderByDescending(x => x.PublishedAt).ThenByDescending(x => x.CreatedAt).ThenBy(x => x.Id).ToListAsync(ct);
-                    vacancies = vacancies.Where(v => MatchesQueueFilters(definition, priorApplications.GetValueOrDefault(v.Id), priorEvaluations.GetValueOrDefault(v.Id))).ToList();
-                    queues.Add(new(definition.ExecutionMode == "browser" ? vacancies.OrderBy(x => discoveryOrder.GetValueOrDefault(x.Id, int.MaxValue)) : vacancies));
+                    vacancies = vacancies.Where(v => checkpoint?.Completed.Contains(v.Id) != true &&
+                        MatchesQueueFilters(definition, priorApplications?.GetValueOrDefault(v.Id), priorEvaluations?.GetValueOrDefault(v.Id))).ToList();
+                    queues.Add(new(definition.ExecutionMode == "browser" ? vacancies.OrderByDescending(v => checkpoint?.Unfinished.Contains(v.Id) == true)
+                        .ThenBy(x => discoveryOrder.GetValueOrDefault(x.Id, int.MaxValue)) : vacancies));
                 }
             }
+            Trace("WorkflowQueueSnapshot", new { vacancyIds = queues.SelectMany(queue => queue)
+                .Where(v => !definition.FreshnessDays.HasValue || outsideAgeLimit ||
+                    v.PublishedAt == null || v.PublishedAt >= DateTime.UtcNow.AddDays(-definition.FreshnessDays.Value))
+                .Select(v => v.Id).Distinct().ToArray() });
             await db.SaveChangesAsync(ct);
             // Round-robin lets a small check budget cover more than the first selected platform.
             while (queues.Any(x => x.Count > 0))
@@ -181,21 +205,37 @@ public sealed class JobSearchWorkflow(JobFlowDb db, IAgentExecutor agents, IBrow
                     !(definition.ExecutionMode == "browser" && definition.AutoSubmit && application.State == ApplicationState.ReadyToSubmit))) { Skip("Application belongs to another workflow or its current state blocks processing: " + application.State); continue; }
                 if ((approvedOnly ? run.Checked : completedApplications) >= definition.MaxApplicationsPerRun)
                 { Skip(approvedOnly ? "Approved application limit reached." : "Prepared application limit reached."); continue; }
-                if (run.Checked >= definition.MaxVacancyChecksPerRun) { Skip("Vacancy check limit reached."); continue; }
-                run.Checked++;
+                var resumingCheck = checkpoint?.Unfinished.Remove(vacancy.Id) == true;
+                if (!resumingCheck && run.Checked >= definition.MaxVacancyChecksPerRun) { Skip("Vacancy check limit reached."); continue; }
                 if (application == null)
                 {
-                    application = new JobApplication { IsTest = platforms[vacancy.JobPlatformId].Adapter == "test-form", CandidateProfileId = profile.Id, VacancyId = vacancy.Id, ResumeVersionId = definition.ResumeVersionId, WorkflowDefinitionId = definitionId };
-                    db.Add(application); await db.SaveChangesAsync(ct);
+                    await using var creation = await db.Database.BeginTransactionAsync(ct);
+                    var sources = await VacancySources.LoadAsync(db, ct);
+                    var aliases = sources.Members(vacancy.Id);
+                    var existing = await db.Applications.Where(x => x.CandidateProfileId == profile.Id && aliases.Contains(x.VacancyId)).Take(2).ToArrayAsync(ct);
+                    if (await db.Set<HistoricalApplication>().AnyAsync(x => x.CandidateProfileId == profile.Id && aliases.Contains(x.VacancyId), ct) ||
+                        existing.Length > 0 && (existing.Length != 1 || !await VacancySources.ContinueReferralAsync(db, existing[0], vacancy, definition, ct)))
+                    {
+                        Skip("Отклик по одному из источников этой вакансии уже существует.");
+                        continue;
+                    }
+                    application = existing.SingleOrDefault() ?? new JobApplication { IsTest = platforms[vacancy.JobPlatformId].Adapter == "test-form", CandidateProfileId = profile.Id, VacancyId = vacancy.Id, ResumeVersionId = definition.ResumeVersionId, WorkflowDefinitionId = definitionId };
+                    if (existing.Length == 0) db.Add(application);
+                    await db.SaveChangesAsync(ct);
+                    await creation.CommitAsync(ct);
                 }
+                if (!resumingCheck) run.Checked++;
+                Trace("WorkflowVacancyCheckStarted", new { vacancyId = vacancy.Id, applicationId = application.Id, resumingCheck });
+                await db.SaveChangesAsync(ct);
                 var stateBeforeProcessing = application.State;
                 var clarifications = await ApplicationClarifications.ReadAsync(db, application.Id, ct);
                 var candidate = profile;
                 var vacancyWorkflow = definition;
+                var previousIssues = resumingCheck || stateBeforeProcessing == ApplicationState.Blocked || clarifications.Length > 0
+                    ? await db.Audit.AsNoTracking().Where(x => x.EntityId == application.Id && x.Action == "BrowserApplicationBlocked")
+                        .OrderByDescending(x => x.CreatedAt).Select(x => x.Details).FirstOrDefaultAsync(ct) : null;
                 if (clarifications.Length > 0)
                 {
-                    var previousIssues = await db.Audit.AsNoTracking().Where(x => x.EntityId == application.Id && x.Action == "BrowserApplicationBlocked")
-                        .OrderByDescending(x => x.CreatedAt).Select(x => x.Details).FirstOrDefaultAsync(ct);
                     (candidate, vacancyWorkflow) = ApplicationClarifications.Context(profile, definition, clarifications, application, previousIssues);
                     db.Audit.Add(new AuditEvent { EntityId = application.Id, EntityType = nameof(JobApplication), Action = "ApplicationClarificationApplied",
                         Details = JsonSerializer.Serialize(new { runId = run.Id, clarificationIds = clarifications.Select(x => x.Id), vacancy.Id }, Json) });
@@ -250,7 +290,7 @@ public sealed class JobSearchWorkflow(JobFlowDb db, IAgentExecutor agents, IBrow
                             {
                                 CandidateQuestions = checkedEvaluation.Decision == "NeedsReview"
                                     ? ai.Clarifications.Select(question => question.Trim())
-                                        .Where(question => question.EndsWith('?'))
+                                        .Where(question => question.EndsWith('?') && !confirmedQuestions.Contains(ProfileAnswers.Key(question)))
                                         .Distinct(StringComparer.OrdinalIgnoreCase).ToArray()
                                     : []
                             };
@@ -262,28 +302,48 @@ public sealed class JobSearchWorkflow(JobFlowDb db, IAgentExecutor agents, IBrow
                             db.Audit.Add(new AuditEvent { EntityId = application.Id, EntityType = nameof(JobApplication), Action = "EvaluationValidated",
                                 Details = JsonSerializer.Serialize(new { evaluationId = savedEvaluation.Id, validation.AgentExecutionId, validation.IsValid,
                                     rejectedSkills = validation.Skills.Where(x => x.Status == "Unsupported").Select(x => x.ClaimedSkill).ToArray(), validation.Warnings }, Json) });
-                        // Keep the decision and validation evidence durable even when this application is blocked.
-                        await db.SaveChangesAsync(ct);
                         if (evaluation.Validation is { IsValid: false } invalid)
+                        {
+                            // Keep the validation evidence even when the assessment cannot move to drafting.
+                            await db.SaveChangesAsync(ct);
                             throw new HumanReviewRequiredException("Оценка сохранена; требуется проверка навыков: " +
                                 string.Join("; ", invalid.Warnings)[..Math.Min(1400, string.Join("; ", invalid.Warnings).Length)]);
+                        }
                         Move(application, evaluation.Decision == "Reject" ? ApplicationState.Rejected : ApplicationState.Drafting);
+                        if (application.State == ApplicationState.Rejected) run.Rejected++;
                         await db.SaveChangesAsync(ct);
                     }
-                    if (application.State == ApplicationState.Rejected) { run.Rejected++; continue; }
+                    if (application.State == ApplicationState.Rejected) continue;
                     run.Stage = "CoverLetter"; await db.SaveChangesAsync(ct);
                     if (clarifications.Length > 0 && definition.LetterAgentId == null)
                         throw new HumanReviewRequiredException("Для доработки письма с уточнением назначьте агента сопроводительного письма в workflow.");
-                    var letter = $"Здравствуйте! Рассматриваю вакансию «{vacancy.Title}».\n\nПодтверждённые сведения из моего профиля:\n" +
-                        string.Join("\n", facts) + "\n\nБуду рад обсудить требования и условия.\n" + profile.Name;
-                    if (definition.LetterAgentId is Guid writer)
+                    var letterKey = ResumeAgentService.Hash(JsonSerializer.Serialize(new { candidate, vacancyWorkflow.Instructions,
+                        vacancy.Description, vacancy.Title, vacancy.Employer, evaluation }, Json));
+                    var reuseLetter = resumingCheck && application.State == ApplicationState.Drafting &&
+                        checkpoint!.Letters.TryGetValue(vacancy.Id, out var savedLetter) &&
+                        savedLetter.ApplicationId == application.Id && savedLetter.Revision == application.Revision && savedLetter.Key == letterKey;
+                    var letter = application.CoverLetter;
+                    var letterService = new CoverLetterService(db, agents);
+                    if (!reuseLetter || string.IsNullOrWhiteSpace(letter))
                     {
-                        letter = await new CoverLetterService(db, agents).PrepareAsync(writer, candidate, vacancy, evaluation, vacancyWorkflow, ct);
+                        letter = definition.LetterAgentId is Guid writer
+                            ? await letterService.PrepareAsync(writer, candidate, vacancy, evaluation, vacancyWorkflow, ct, previousIssues)
+                            : $"Здравствуйте! Рассматриваю вакансию «{vacancy.Title}».\n\nПодтверждённые сведения из моего профиля:\n" +
+                                string.Join("\n", facts) + "\n\nБуду рад обсудить требования и условия.\n" +
+                                ((await letterService.RussianNameAsync(profile.Id, ct)) is { Length: > 0 } russianName ? russianName : profile.Name);
+                        if (string.IsNullOrWhiteSpace(letter) || letter.Length > 30000)
+                            throw new InvalidOperationException("Cover letter is empty or too long.");
+                        application.CoverLetter = letter;
+                        Trace("WorkflowCoverLetterPrepared", new { vacancyId = vacancy.Id, applicationId = application.Id,
+                            application.Revision, key = letterKey, characters = letter.Length });
                     }
-                    if (string.IsNullOrWhiteSpace(letter) || letter.Length > 30000) throw new InvalidOperationException("Cover letter is empty or too long.");
-                    Trace("WorkflowCoverLetterPrepared", new { vacancyId = vacancy.Id, applicationId = application.Id, characters = letter.Length });
+                    else
+                    {
+                        letter = CoverLetterName.Localize(letter, candidate.Name, await letterService.RussianNameAsync(profile.Id, ct));
+                    }
                     run.Stage = "Preparation"; await db.SaveChangesAsync(ct);
-                    await new ResumeAgentService(db, agents).PrepareAsync(vacancyWorkflow, candidate, vacancy, application, ct);
+                    if (!reuseLetter || !await HasVerifiedResumeCheckpointAsync(run, application, candidate, ct))
+                        await new ResumeAgentService(db, agents).PrepareAsync(vacancyWorkflow, candidate, vacancy, application, ct, previousIssues);
                     application.CoverLetter = letter; Move(application, ApplicationState.ReadyForReview); run.Prepared++;
                     completedApplications++;
                     Trace("WorkflowApplicationPrepared", new { vacancyId = vacancy.Id, applicationId = application.Id, application.ResumeVersionId, vacancy.Url, requiresReview = evaluation.Decision != "Proceed" || !definition.AutoSubmit });
@@ -291,11 +351,15 @@ public sealed class JobSearchWorkflow(JobFlowDb db, IAgentExecutor agents, IBrow
                         db.Add(new Notification { CandidateProfileId = profile.Id, Kind = "Approval", Title = "Отклик ожидает проверки", Message = vacancy.Title + " — " + vacancy.Employer,
                             Url = vacancy.Url, RelatedId = application.Id });
                     await db.SaveChangesAsync(ct);
+                    if (definition.ExecutionMode == "browser" && definition.AutoSubmit && evaluation.Decision == "Proceed")
+                    {
+                        Move(application, ApplicationState.ReadyToSubmit);
+                        await db.SaveChangesAsync(ct);
+                    }
                     if (definition.ExecutionMode == "browser" && !outsideAgeLimit && !(preparationOnly && clarifications.Length > 0) && evaluation.Decision == "Proceed" &&
                         await PrepareExternalAsync(application, vacancy, candidate, vacancyWorkflow)) continue;
                     if (definition.ExecutionMode == "browser" && definition.AutoSubmit && evaluation.Decision == "Proceed")
                     {
-                        Move(application, ApplicationState.ReadyToSubmit); await db.SaveChangesAsync(ct);
                         await SubmitAsync(application, vacancy, candidate, vacancyWorkflow);
                     }
                 }
@@ -303,7 +367,7 @@ public sealed class JobSearchWorkflow(JobFlowDb db, IAgentExecutor agents, IBrow
                 {
                     // Keep the vacancy pending; a provider outage is not a failure of this application.
                     // Never roll back submission states with an uncertain external side effect.
-                    if (application.State is ApplicationState.Evaluating or ApplicationState.Drafting)
+                    if (application.State == ApplicationState.Evaluating)
                         application.State = stateBeforeProcessing;
                     await db.SaveChangesAsync(CancellationToken.None);
                     throw;
@@ -327,15 +391,23 @@ public sealed class JobSearchWorkflow(JobFlowDb db, IAgentExecutor agents, IBrow
                 }
                 catch (Exception ex)
                 {
-                    if (application.State is ApplicationState.Evaluating or ApplicationState.Drafting or ApplicationState.ReadyToSubmit) Move(application, ApplicationState.Blocked);
+                    if (!ct.IsCancellationRequested && ex is not IOException &&
+                        application.State is ApplicationState.Evaluating or ApplicationState.Drafting or ApplicationState.ReadyToSubmit) Move(application, ApplicationState.Blocked);
                     await db.SaveChangesAsync(CancellationToken.None);
-                    if (definition.ExecutionMode != "browser" || ct.IsCancellationRequested) throw;
+                    if (definition.ExecutionMode != "browser" || ct.IsCancellationRequested || ex is IOException) throw;
                     run.NeedsAttention++;
                     var needsReview = ex is HumanReviewRequiredException;
-                    if (!needsReview) { run.Errors++; technicalDetails.Add(vacancy.Title + ": " + ex.Message); }
-                    failureDetails.Add(vacancy.Title + ": " + ex.Message);
+                    var detail = vacancy.Title + ": " + ex.Message;
+                    if (needsReview) RecordReview(detail);
+                    else { run.Errors++; run.Error = AppendDetail(run.Error, detail, 4000); }
                     Trace("WorkflowApplicationBlocked", new { vacancyId = vacancy.Id, applicationId = application.Id, vacancy.Url, kind = needsReview ? "Review" : "Error", reason = ex.Message });
                     db.Audit.Add(new AuditEvent { EntityId = application.Id, EntityType = nameof(JobApplication), Action = "BrowserApplicationBlocked", Details = ex.Message[..Math.Min(2000, ex.Message.Length)] });
+                    if (application.State == ApplicationState.AwaitingHumanAction)
+                    {
+                        // The actionable notification and checkpoint were already stored together.
+                        await db.SaveChangesAsync(ct);
+                        continue;
+                    }
                     var attention = await db.Set<Notification>().FirstOrDefaultAsync(x => x.RelatedId == application.Id && x.Kind == "Attention" && x.ReadAt == null, ct);
                     if (attention == null)
                         db.Add(new Notification { CandidateProfileId = profile.Id, Kind = needsReview ? "Review" : "Error", Title = needsReview ? "Подготовка требует проверки" : "Ошибка подготовки отклика", Message = vacancy.Title + ": " + ex.Message[..Math.Min(1000, ex.Message.Length)], Url = vacancy.Url, RelatedId = application.Id });
@@ -354,14 +426,12 @@ public sealed class JobSearchWorkflow(JobFlowDb db, IAgentExecutor agents, IBrow
             }
             if (discoveryFailures.Count > 0)
             {
-                run.Error = "Platform checks failed: " + string.Join(", ", discoveryFailures);
-                if (definition.ExecutionMode == "browser" && failureDetails.Count > 0)
-                    run.Error += ". " + string.Join(" | ", failureDetails).Substring(0, Math.Min(4000, string.Join(" | ", failureDetails).Length));
-                throw new InvalidOperationException(run.Error);
+                var summary = "Platform checks failed: " + string.Join(", ", discoveryFailures);
+                run.Error = definition.ExecutionMode == "browser" && run.Error.Length > 0
+                    ? AppendDetail(summary, run.Error, 4000) : summary;
+                if (definition.ExecutionMode != "browser") throw new InvalidOperationException(run.Error);
             }
-            run.Status = run.NeedsAttention > 0 ? "NeedsAttention" : "Succeeded";
-            if (run.NeedsAttention > 0) run.AttentionDetails = string.Join(" | ", failureDetails)[..Math.Min(8000, string.Join(" | ", failureDetails).Length)];
-            run.Error = string.Join(" | ", technicalDetails)[..Math.Min(4000, string.Join(" | ", technicalDetails).Length)];
+            run.Status = run.NeedsAttention > 0 || discoveryFailures.Count > 0 ? "NeedsAttention" : "Succeeded";
             run.Stage = definition.ExecutionMode == "browser" ? "Completed" : "Review";
             return run;
 
@@ -378,8 +448,9 @@ public sealed class JobSearchWorkflow(JobFlowDb db, IAgentExecutor agents, IBrow
                 if (application.State == ApplicationState.ReadyToSubmit) Move(application, ApplicationState.ReadyForReview);
                 run.NeedsAttention++;
                 var report = await ExternalApplicationDraft.ReadAsync(db, application.Id, ct);
-                failureDetails.Add(vacancy.Title + ": " + (application.State == ApplicationState.SubmissionUnknown
+                RecordReview(vacancy.Title + ": " + (application.State == ApplicationState.SubmissionUnknown
                     ? "Результат внешней отправки неизвестен. Не отправляйте повторно."
+                    : application.State == ApplicationState.AwaitingHumanAction ? "Требуется ваше действие в сохранённой вкладке."
                     : report?.Reason ?? "Внешняя форма ожидает проверки и ручной отправки."));
                 await db.SaveChangesAsync(ct);
                 return true;
@@ -392,23 +463,29 @@ public sealed class JobSearchWorkflow(JobFlowDb db, IAgentExecutor agents, IBrow
                 else
                 {
                     run.NeedsAttention++;
-                    failureDetails.Add(vacancy.Title + ": " + (attempt?.Outcome == "SubmissionUnknown" ? attempt.Evidence : "Application history blocks a duplicate submission."));
+                    RecordReview(vacancy.Title + ": " + (attempt?.Outcome == "SubmissionUnknown" ? attempt.Evidence : "Application history blocks a duplicate submission."));
                 }
                 await db.SaveChangesAsync(ct);
             }
         }
         catch (Exception ex)
         {
-            if (ModelProviderException.Find(ex) is { } providerError)
+            var providerError = ModelProviderException.Find(ex);
+            if (providerError != null)
             {
                 run.Errors++;
                 db.Audit.Add(new AuditEvent { EntityId = run.Id, EntityType = nameof(WorkflowRun), Action = "WorkflowProviderStopped",
                     Details = JsonSerializer.Serialize(new { providerError.Code, providerError.Retryable, providerError.DiagnosticId, reason = providerError.Message }, Json) });
             }
+            if (definition.ExecutionMode == "browser" && !preparationOnly && !approvedOnly &&
+                (ex is OperationCanceledException or IOException || providerError is { Retryable: true } or { Code: "rate_limit" }))
+                db.Audit.Add(new AuditEvent { EntityId = run.Id, EntityType = nameof(WorkflowRun), Action = "WorkflowResumableStop",
+                    Details = "{}" });
             run.Status = ex is OperationCanceledException ? "Interrupted" : "Failed";
             if (ex is not OperationCanceledException && run.Errors == 0) run.Errors = 1;
-            if (string.IsNullOrEmpty(run.Error))
-                run.Error = ex is OperationCanceledException ? "Cancelled or timed out." : ex.Message[..Math.Min(4000, ex.Message.Length)];
+            var stopReason = ex is OperationCanceledException ? "Cancelled or timed out." : ex.Message;
+            if (run.Error != stopReason)
+                run.Error = AppendDetail(stopReason, run.Error, 4000);
             throw;
         }
         finally
@@ -441,6 +518,106 @@ public sealed class JobSearchWorkflow(JobFlowDb db, IAgentExecutor agents, IBrow
             }
         }
     }
+    private sealed record LetterCheckpoint(Guid ApplicationId, int Revision, string Key);
+    private sealed record QueueCheckpoint(WorkflowRun Run, HashSet<Guid> Completed, HashSet<Guid> Unfinished,
+        HashSet<Guid> AttemptedSources, HashSet<Guid> FailedSources, Guid[] Discovered, Dictionary<Guid, LetterCheckpoint> Letters);
+
+    private async Task<bool> HasVerifiedResumeCheckpointAsync(WorkflowRun run, JobApplication application, CandidateProfile candidate, CancellationToken ct)
+    {
+        var resume = await db.ResumeVersions.AsNoTracking().SingleOrDefaultAsync(v => v.Id == application.ResumeVersionId, ct);
+        if (resume is not { Origin: "AgentGenerated", SourceResumeVersionId: { } sourceId } ||
+            resume.CreatedAt < run.CreatedAt || resume.VacancyId != application.VacancyId || resume.Sha256.Length == 0) return false;
+        var sourceText = await db.ResumeVersions.AsNoTracking().Where(v => v.Id == sourceId && v.Origin == "Uploaded")
+            .Select(v => v.ExtractedText).SingleOrDefaultAsync(ct);
+        if (sourceText == null || ResumeAgentService.Hash(ResumeAgentService.Dossier(candidate) + "\nSource resume:\n" + sourceText) != resume.DossierHash)
+            return false;
+        var path = ResumeAgentService.PathFor(resume);
+        if (!File.Exists(path)) return false;
+        try
+        {
+            await using var file = File.OpenRead(path);
+            return Convert.ToHexString(await System.Security.Cryptography.SHA256.HashDataAsync(file, ct)) == resume.Sha256;
+        }
+        catch (FileNotFoundException) { return false; }
+    }
+
+    private async Task<QueueCheckpoint?> ReadCheckpointAsync(WorkflowDefinition definition, JsonElement settings, CancellationToken ct)
+    {
+        var prior = await db.Set<WorkflowRun>().Where(x => x.WorkflowDefinitionId == definition.Id && !x.PreparationOnly)
+            .OrderByDescending(x => x.CreatedAt).FirstOrDefaultAsync(ct);
+        if (prior == null || prior.Status is not ("Running" or "Failed" or "Interrupted") ||
+            prior.Stage is not ("Discovery" or "Evaluation" or "CoverLetter" or "Preparation" or "SavedVacancies" or "Submission" or "Mail")) return null;
+
+        var completed = new HashSet<Guid>();
+        var started = new HashSet<Guid>();
+        var sources = new HashSet<Guid>();
+        var failedSources = new HashSet<Guid>();
+        var discovered = new HashSet<Guid>();
+        var letters = new Dictionary<Guid, LetterCheckpoint>();
+        var resumableStop = false;
+        var versioned = false;
+        var matchingStart = false;
+        var events = db.Audit.AsNoTracking().Where(e => e.EntityId == prior.Id && e.EntityType == nameof(WorkflowRun))
+            .OrderBy(e => e.CreatedAt).ThenBy(e => e.Id)
+            .Select(e => new { e.Action, e.Details }).AsAsyncEnumerable();
+        await foreach (var entry in events.WithCancellation(ct))
+        {
+            if (entry.Action == "WorkflowResumableStop") { resumableStop = true; continue; }
+            if (entry.Action == "WorkflowResumedAfterRestart") resumableStop = false;
+            if (entry.Action is not ("WorkflowStarted" or "WorkflowDiscoveryCompleted" or "WorkflowDiscoveryFailed" or
+                "WorkflowApplicationPrepared" or "WorkflowApplicationBlocked" or "WorkflowVacancySkipped" or
+                "WorkflowVacancyCheckStarted" or "WorkflowVacancyEvaluated" or "WorkflowCoverLetterPrepared" or "WorkflowVacancyDiscovered")) continue;
+            using var payload = JsonDocument.Parse(entry.Details);
+            if (!payload.RootElement.TryGetProperty("details", out var detail)) continue;
+            if (entry.Action == "WorkflowStarted")
+            {
+                matchingStart = JsonElement.DeepEquals(detail, settings) && (!payload.RootElement.TryGetProperty("revision", out var revision) || revision.GetInt32() == definition.Revision);
+                versioned = payload.RootElement.TryGetProperty("checkpointVersion", out var version) && version.GetInt32() == 2;
+            }
+            if (entry.Action == "WorkflowDiscoveryCompleted") sources.Add(detail.GetProperty("platformId").GetGuid());
+            if (entry.Action == "WorkflowDiscoveryFailed") failedSources.Add(detail.GetProperty("platformId").GetGuid());
+            if (!detail.TryGetProperty("vacancyId", out var vacancy)) continue;
+            var id = vacancy.GetGuid();
+            switch (entry.Action)
+            {
+                case "WorkflowApplicationPrepared":
+                case "WorkflowApplicationBlocked":
+                case "WorkflowVacancySkipped" when !detail.TryGetProperty("reason", out var skipReason) ||
+                    !skipReason.GetString()!.EndsWith("limit reached.", StringComparison.Ordinal):
+                    completed.Add(id);
+                    break;
+                case "WorkflowVacancyCheckStarted":
+                case "WorkflowVacancyEvaluated":
+                    started.Add(id);
+                    break;
+                case "WorkflowCoverLetterPrepared":
+                    started.Add(id);
+                    if (detail.TryGetProperty("key", out var key))
+                        letters[id] = new(detail.GetProperty("applicationId").GetGuid(), detail.GetProperty("revision").GetInt32(), key.GetString()!);
+                    break;
+                case "WorkflowVacancyDiscovered":
+                    discovered.Add(id);
+                    break;
+            }
+        }
+        if (!matchingStart || (prior.Status != "Running" && !resumableStop) ||
+            (!versioned && (failedSources.Count > 0 || !sources.SetEquals(definition.SelectedPlatforms())))) return null;
+        // Evaluation evidence can be saved just before a crash, before its state transition.
+        // Only a committed rejection is terminal; otherwise finish the already counted check.
+        var rejected = await db.Applications.AsNoTracking().Where(a => a.WorkflowDefinitionId == definition.Id &&
+            a.State == ApplicationState.Rejected && started.Contains(a.VacancyId)).Select(a => a.VacancyId).ToListAsync(ct);
+        completed.UnionWith(rejected);
+        started.ExceptWith(completed);
+        sources.UnionWith(failedSources);
+        return new(prior, completed, started, sources, failedSources, discovered.ToArray(), letters);
+    }
+
+    private static string AppendDetail(string first, string next, int limit)
+    {
+        var text = first.Length == 0 ? next : next.Length == 0 ? first : first + " | " + next;
+        return text[..Math.Min(text.Length, limit)];
+    }
+
     public async Task ValidateAsync(WorkflowDefinition definition, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(definition.Name)) throw new ArgumentException("Workflow name is required.");
@@ -451,8 +628,8 @@ public sealed class JobSearchWorkflow(JobFlowDb db, IAgentExecutor agents, IBrow
         if (definition.SendsApprovedOnly() && (definition.ExecutionMode != "browser" || definition.VacancySource != "saved" ||
             !definition.AutoSubmit || definition.EvaluationResultFilter != "all" || definition.CheckMail))
             throw new ArgumentException("Для отправки готовых откликов выберите браузерный режим, сохранённые вакансии и автоотправку. Проверка почты и фильтр оценки не нужны.");
-        if (definition.SubmitExternalApplications && !definition.SendsApprovedOnly())
-            throw new ArgumentException("Внешняя автоотправка доступна только для workflow готовых откликов.");
+        if (definition.SubmitExternalApplications && (!definition.AutoSubmit || definition.ExecutionMode != "browser"))
+            throw new ArgumentException("Для внешней автоотправки включите автоотправку в браузерном workflow.");
         if (definition.EvaluationResultFilter is not ("all" or "Unevaluated" or "Proceed" or "NeedsReview" or "Reject"))
             throw new ArgumentException("Select an evaluation result filter.");
         if (definition.VacancySource != "search" && definition.ExecutionMode != "browser")

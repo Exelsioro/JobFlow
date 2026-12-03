@@ -19,15 +19,46 @@ public sealed partial class BrowserWorkflowDriver
     public async Task<bool> PrepareExternalDraftAsync(WorkflowDefinition workflow, JobPlatform platform, CandidateProfile candidate,
         Vacancy vacancy, JobApplication application, CancellationToken ct)
     {
-        // Retain real handoffs. An explicitly approved retry can recheck an unverified destination.
+        var send = workflow.SubmitExternalApplications && workflow.AutoSubmit && !application.IsTest &&
+            application.State == ApplicationState.ReadyToSubmit;
         var previous = await ExternalApplicationDraft.ReadAsync(db, application.Id, ct);
         var retryUnverified = previous is { Outcome: "Suspicious", Verified: false } &&
             (IsHireHiContactOpening(previous.Url) ||
              workflow.SendsApprovedOnly() && application.State == ApplicationState.ReadyToSubmit);
-        if (previous != null && !retryUnverified) return true;
-        var send = workflow.SubmitExternalApplications && workflow.SendsApprovedOnly() && workflow.AutoSubmit &&
-            !application.IsTest && application.State == ApplicationState.ReadyToSubmit;
-        if (send) await ReadVacancyAsync(workflow, platform, vacancy, ct);
+        if (previous != null && !retryUnverified && !(send && previous.Outcome == "Routed")) return true;
+        if (send && await (await VacancySources.LoadAsync(db, ct)).HasSubmissionAsync(db, application, ct))
+            throw new HumanReviewRequiredException("Для этой вакансии уже есть отправка или попытка. Повторной отправки не будет.");
+        var visited = new HashSet<string> { VacancyIdentity.CanonicalUrl(vacancy.Url) };
+        for (var hop = 0; hop < 4; hop++)
+        {
+            if (send) await ReadVacancyAsync(workflow, platform, vacancy, ct);
+            if (hop > 0 && (string.IsNullOrWhiteSpace(vacancy.Employer) || string.IsNullOrWhiteSpace(vacancy.Title) ||
+                !NormalizeEvidence(vacancy.Description).Contains(NormalizeEvidence(vacancy.Employer), StringComparison.Ordinal) ||
+                !NormalizeEvidence(vacancy.Description).Contains(NormalizeEvidence(vacancy.Title), StringComparison.Ordinal)))
+                throw new HumanReviewRequiredException("На исходной площадке не подтвердились работодатель и должность. Данные не вводились.");
+            JobPlatform? next = null;
+            string? destination = null;
+            var handled = await ProbeDestinationAsync(workflow, platform, candidate, vacancy, application, send,
+                (board, url) => { next = board; destination = url; }, ct);
+            if (next == null || destination == null)
+            {
+                if (handled || hop == 0) return handled;
+                await new BrowserSubmissionService(db, this).SubmitAsync(workflow, application, platform, candidate, vacancy, ct);
+                return true;
+            }
+            if (!visited.Add(VacancyIdentity.CanonicalUrl(destination)))
+                throw new HumanReviewRequiredException("Площадки вернули отклик на уже проверенный адрес.");
+            // Keep the original application and PDF identity; the search source is not replaced in storage.
+            vacancy = new Vacancy { Id = vacancy.Id, JobPlatformId = next.Id, Url = destination,
+                Title = vacancy.Title, Employer = vacancy.Employer, ExternalId = VacancyIdentity.ExternalId(destination) };
+            platform = next;
+        }
+        throw new HumanReviewRequiredException("Не найден конечный адрес отклика после переходов между площадками.");
+    }
+
+    private async Task<bool> ProbeDestinationAsync(WorkflowDefinition workflow, JobPlatform platform, CandidateProfile candidate,
+        Vacancy vacancy, JobApplication application, bool send, Action<JobPlatform,string> follow, CancellationToken ct)
+    {
         await using var lease = await sessions.AcquireAsync(workflow.BrowserProfileId!.Value, ct, platform.BrowserMode, workflowToken);
         var page = lease.Page;
         Func<string, CancellationToken, Task<System.Net.IPAddress[]>>? resolve = externalResolver == null ? null : externalResolver.ResolveAsync;
@@ -43,7 +74,14 @@ public sealed partial class BrowserWorkflowDriver
             var recovery = new RecoveryState();
             var remaining = workflow.MaxBrowserSteps;
             var isHireHi = new Uri(platform.Url).IdnHost is "hirehi.ru" or "www.hirehi.ru";
+            var referralOnly = isHireHi || platform.Adapter == "aggregator";
+            bool NativeForm()
+            {
+                if (referralOnly) throw new HumanReviewRequiredException("Не найдена ссылка на исходную вакансию. Через форму или чат агрегатора отклик не отправляется.");
+                return false;
+            }
             string sourceEvidence = "", referralLabel = "";
+            var openedInlineForm = false;
             while (remaining-- > 0)
             {
                 var observed = await ObserveAsync(page, sourceGuard, ct);
@@ -61,6 +99,13 @@ public sealed partial class BrowserWorkflowDriver
                     });
                     if (boundary.Referral != null) break;
                     if (result.Outcome == "FormOpened") return false; // Native form, not an external handoff.
+                    if (send && result.Outcome == "Challenge" && sourceGuard.Allows(page.Url))
+                    {
+                        var version = await db.ResumeVersions.AsNoTracking().SingleAsync(x => x.Id == application.ResumeVersionId, ct);
+                        await PauseForHumanAsync(page, workflow, platform, vacancy, application, ResumeAgentService.PathFor(version),
+                            false, "", false, false, "Площадка ожидает ручную проверку CAPTCHA.", ct);
+                        return true;
+                    }
                     throw new HumanReviewRequiredException(HeadHunterBlocker(result.Outcome) ?? (result.Outcome switch
                     {
                         "LoginRequired" => "Площадка открыла страницу входа после нажатия «Откликнуться». Отклик не отправлен.",
@@ -75,8 +120,43 @@ public sealed partial class BrowserWorkflowDriver
                         x.Label.Equals("Отклик", StringComparison.OrdinalIgnoreCase) && x.Href == observed.Snapshot.Url.TrimEnd('#') + "#").ToArray()
                     : [];
                 var hireHiEntry = hireHiEntries.Length == 1 ? hireHiEntries[0] : null;
-                if (hireHiEntry == null && observed.Snapshot.Controls.Any(x => x.InputType == "file" || x.InputType == "textarea"))
-                    return false;
+                if (send && !referralOnly && workflow.SendsApprovedOnly() && sourceGuard.Allows(page.Url))
+                {
+                    if (IsClosed(observed.Snapshot.Text)) throw new VacancyUnavailableException("closed", "Вакансия закрыта.");
+                    // A long form may be open while its upload field is hidden and its textarea
+                    // is below the fold. Do not depend on either appearing in the agent snapshot.
+                    var emails = page.Locator("form:visible input[type=email]:visible, form:visible input[autocomplete=email]:visible");
+                    for (var i = 0; i < await emails.CountAsync(); i++)
+                    {
+                        if (!await IsApprovedFormControlAsync(page, emails.Nth(i), vacancy)) continue;
+                        var version = await db.ResumeVersions.AsNoTracking().SingleAsync(x => x.Id == application.ResumeVersionId, ct);
+                        await boundary.DisposeAsync();
+                        await new BrowserSubmissionService(db, this).SubmitAsync(workflow, application, platform, candidate, vacancy, ct,
+                            beforeSubmit => ApplyOnPageAsync(page, workflow, platform, candidate, vacancy, application,
+                                ResumeAgentService.PathFor(version), beforeSubmit, ct, true));
+                        return true;
+                    }
+                    if (openedInlineForm) throw new HumanReviewRequiredException("Нажата кнопка открытия формы, но поля отклика не появились. Данные не вводились, отправки не было.");
+                    var opener = page.Locator("button.form-toggler:visible,button[aria-controls]:visible,button[data-bs-target]:visible")
+                        .Filter(new() { HasTextRegex = new Regex("apply|отклик", RegexOptions.IgnoreCase) });
+                    if (await opener.CountAsync() == 1 && await opener.EvaluateAsync<bool>("""
+                        button => {
+                          if (button.form || button.disabled || !/apply|отклик/i.test(button.innerText)) return false;
+                          const id = button.getAttribute('aria-controls') || button.getAttribute('data-bs-target')?.replace(/^#/, '');
+                          const scope = id ? document.getElementById(id) : button.parentElement;
+                          const forms = scope?.matches('form') ? [scope] : scope?.querySelectorAll('form');
+                          return forms?.length === 1 && !!forms[0].querySelector('input[type=email]') &&
+                            !!forms[0].querySelector('input[type=file]') && !forms[0].getBoundingClientRect().height;
+                        }
+                        """))
+                    {
+                        await opener.ClickAsync();
+                        openedInlineForm = true;
+                        await SettleAsync(page, ct);
+                        continue;
+                    }
+                }
+                if (!referralOnly && observed.Snapshot.Controls.Any(x => x.InputType == "file" || x.InputType == "textarea")) return NativeForm();
                 sourceEvidence = observed.Snapshot.Text;
                 var action = hireHiEntry != null
                     ? new BrowserAction("click", hireHiEntry.Id, "", "", "Check the original vacancy link without sending data.", [])
@@ -85,7 +165,8 @@ public sealed partial class BrowserWorkflowDriver
                     vacancy = new { vacancy.Title, vacancy.Employer, vacancy.Url }, remainingSteps = remaining,
                     task = "Locate this vacancy's application entry point. Only navigate/click to open the application form. " +
                         "Do not fill, upload, check consent, register or submit anything. If an application form is already visible return finish. " +
-                        "Use the observed Apply/Respond button, including an external employer or ATS link. Stop for login or CAPTCHA."
+                        "Use the observed Apply/Respond button, including an external employer or ATS link. Stop for login or CAPTCHA. " +
+                        (referralOnly ? "This is an aggregator: ignore its chat and native form, find the link to the original job instead." : "")
                 }, memory, ct, label => { referralLabel = label; boundary.AllowReferral = true; });
                 if (action.Action == "visual")
                 {
@@ -94,11 +175,11 @@ public sealed partial class BrowserWorkflowDriver
                     continue;
                 }
                 Trace(workflow, "external-probe", action, observed.Snapshot);
-                if (action.Action is "finish" or "blocked" or "fill" or "upload" or "select" or "check" or "submit") return false;
-                if (action.Action is not ("navigate" or "click" or "wait")) return false;
+                if (action.Action is "finish" or "blocked" or "fill" or "upload" or "select" or "check" or "submit") return NativeForm();
+                if (action.Action is not ("navigate" or "click" or "wait")) return NativeForm();
                 var control = action.Action == "navigate" ? observed.Snapshot.Controls.FirstOrDefault(x => x.Href == action.Url) :
                     observed.Snapshot.Controls.FirstOrDefault(x => x.Id == action.Target);
-                if (action.Action != "wait" && (control == null || control.IsSubmit)) return false;
+                if (action.Action != "wait" && (control == null || control.IsSubmit)) return NativeForm();
                 sourceEvidence = observed.Snapshot.Text;
                 referralLabel = control?.Label ?? "";
                 boundary.AllowReferral = Regex.IsMatch(referralLabel, @"apply|application|отклик|отправ|подать|карьер|career|bewerb|aplik", RegexOptions.IgnoreCase);
@@ -106,7 +187,7 @@ public sealed partial class BrowserWorkflowDriver
                 if (outbound.Length > 0 && !sourceGuard.Allows(outbound))
                 {
                     if (boundary.AllowReferral) boundary.RecordReferral(outbound);
-                    else return false;
+                    else return NativeForm();
                 }
                 else
                 {
@@ -125,7 +206,7 @@ public sealed partial class BrowserWorkflowDriver
                     throw new HumanReviewRequiredException("Кнопка «Отклик» на HireHi не открыла проверяемую ссылку на исходную вакансию. Данные не вводились.");
                 }
             }
-            if (boundary.Referral == null) return false;
+            if (boundary.Referral == null) return NativeForm();
             boundary.AllowReferral = false;
             var target = boundary.Referral;
             var reason = "Не удалось подтвердить сайт работодателя. Проверьте адрес вручную.";
@@ -140,6 +221,7 @@ public sealed partial class BrowserWorkflowDriver
                 if (host == "hh.ru" || host.EndsWith(".hh.ru", StringComparison.OrdinalIgnoreCase)) return "hh.ru";
                 if (host == "rabota.by" || host.EndsWith(".rabota.by", StringComparison.OrdinalIgnoreCase)) return "rabota.by";
                 if (host == "linkedin.com" || host.EndsWith(".linkedin.com", StringComparison.OrdinalIgnoreCase)) return "LinkedIn";
+                if (VacancySources.PostingUrl(url) == null) return null;
                 return otherPlatforms.FirstOrDefault(x => Uri.TryCreate(x.Url, UriKind.Absolute, out var board) &&
                     (OnHost(host, board.IdnHost.StartsWith("www.", StringComparison.OrdinalIgnoreCase) ? board.IdnHost[4..] : board.IdnHost)))?.Name;
             }
@@ -183,10 +265,17 @@ public sealed partial class BrowserWorkflowDriver
                         reason = v.GetProperty("reason").GetString() ?? reason;
                         if (verified)
                         {
+                            if (VacancySources.PostingUrl(destination) is { } original &&
+                                !await db.Audit.AnyAsync(x => x.EntityId == application.Id && x.Action == VacancySources.OriginalLink && x.Details == original, ct))
+                            {
+                                db.Audit.Add(new AuditEvent { EntityId = application.Id, EntityType = nameof(JobApplication),
+                                    Action = VacancySources.OriginalLink, Details = original });
+                                await db.SaveChangesAsync(ct);
+                            }
                             boundary.VerifiedOrigin = new Uri(page.Url).GetLeftPart(UriPartial.Authority);
                             reason = await FillExternalAsync(workflow, platform, candidate, vacancy, application, page, boundary,
                                 Math.Max(1, remaining), send, ct);
-                            if (application.State is ApplicationState.Submitted or ApplicationState.SubmissionUnknown) return true;
+                            if (application.State is ApplicationState.Submitted or ApplicationState.SubmissionUnknown or ApplicationState.AwaitingHumanAction) return true;
                         }
                         else reason = "Подлинность формы не подтверждена; данные не заполнены. " + reason;
                     }
@@ -198,13 +287,21 @@ public sealed partial class BrowserWorkflowDriver
             }
             else if (!targetAllowed) reason = "Внешний адрес не прошёл проверку HTTPS и публичного адреса; данные не заполнены.";
 
+            var nextBoard = send && routed != null && VacancySources.PostingUrl(destination) != null
+                ? otherPlatforms.FirstOrDefault(p => p.Adapter != "test-form" && Uri.TryCreate(p.Url, UriKind.Absolute, out _) && new PageGuard(page, new Uri(p.Url)).Allows(destination))
+                : null;
             if (routed != null)
             {
                 reason = "Ведёт на площадку " + routed + ". Обработайте вакансию на этой площадке; внешний отклик не отправлен.";
                 db.Audit.Add(new AuditEvent { EntityId = application.Id, EntityType = nameof(JobApplication),
                     Action = ExternalApplicationDraft.PlatformReferralAction, Details = VacancyIdentity.CanonicalUrl(destination) });
+                if (nextBoard != null)
+                {
+                    reason = "Переход на исходную площадку: " + nextBoard.Name;
+                    follow(nextBoard, destination);
+                }
             }
-            if (application.State == ApplicationState.ReadyToSubmit)
+            if (nextBoard == null && application.State == ApplicationState.ReadyToSubmit)
                 Workflow.Transition(application, send && !verified && routed == null ? ApplicationState.Blocked : ApplicationState.ReadyForReview);
             if (send && routed == null)
             {
@@ -226,7 +323,7 @@ public sealed partial class BrowserWorkflowDriver
             // Save metadata before retaining a live tab. The report remains available after process/browser restarts.
             db.Audit.Add(new AuditEvent { EntityId = application.Id, EntityType = nameof(JobApplication),
                 Action = ExternalApplicationDraft.AuditAction, Details = JsonSerializer.Serialize(report) });
-            db.Add(new Notification { CandidateProfileId = candidate.Id, Kind = "Review", Title = "Проверьте внешнюю форму отклика",
+            if (nextBoard == null) db.Add(new Notification { CandidateProfileId = candidate.Id, Kind = "Review", Title = "Проверьте внешнюю форму отклика",
                 Message = vacancy.Title + " — " + vacancy.Employer + ". " + reason, Url = "/#applications?record=" + application.Id, RelatedId = application.Id });
             await db.SaveChangesAsync(ct);
             if (routed != null) return true;
@@ -438,22 +535,35 @@ public sealed partial class BrowserWorkflowDriver
         var resume = await db.ResumeVersions.AsNoTracking().SingleAsync(x => x.Id == application.ResumeVersionId, ct);
         var resumePath = Path.Combine(Storage.Root, "resumes", resume.StorageKey);
         var guard = new PageGuard(page, new Uri(page.Url));
+        var verifiedPostingUrl = VacancyIdentity.CanonicalUrl(page.Url);
+        var acceptTerms = send && JsonSerializer.Deserialize<SearchRules>(workflow.RulesJson, Json)?.AcceptRequiredApplicationTerms == true;
         var memory = new BrowserAgentMemory();
         var recovery = new RecoveryState();
+        async Task<string> RequestActionAsync(string reason)
+        {
+            if (send) await PauseForHumanAsync(page, workflow, platform, vacancy, application, resumePath, false, "", true, true, reason, ct);
+            return reason;
+        }
         for (var step = 0; step < steps; step++)
         {
             ct.ThrowIfCancellationRequested();
             if (new Uri(page.Url).GetLeftPart(UriPartial.Authority) != boundary.VerifiedOrigin)
                 return "Форма сменила адрес. Требуется повторная ручная проверка; отправки не было.";
+            if (NeedsApprovedFormEvidence(workflow, vacancy) && VacancyIdentity.CanonicalUrl(page.Url) != verifiedPostingUrl)
+                return "После проверки открылась другая страница. Принадлежность формы вакансии не подтверждена; отправки не было.";
             var observed = await ObserveAsync(page, guard, ct);
             memory.Observe(Fingerprint(observed.Snapshot));
-            if (observed.Snapshot.Controls.Any(x => x.InputType == "password") || Regex.IsMatch(observed.Snapshot.Text, "captcha|капч", RegexOptions.IgnoreCase))
-                return "Требуется вход, регистрация или CAPTCHA. Продолжите вручную; отправки не было.";
+            if (observed.Snapshot.Controls.Any(x => x.InputType == "password") || await HumanChallengeRemainsAsync(page, ct))
+                return await RequestActionAsync("Требуется вход или CAPTCHA. Продолжите вручную; отправки не было.");
+            if (acceptTerms && VacancyIdentity.CanonicalUrl(page.Url) == verifiedPostingUrl && !IsClosed(observed.Snapshot.Text) &&
+                await AcceptApplicationTermsAsync(page, application, null, ct)) continue;
             var action = await DecideForPageAsync(workflow, "external-draft", page, guard, observed, new
             {
                 candidate, vacancy = new { vacancy.Title, vacancy.Employer, vacancy.Url }, application.CoverLetter,
                 resume = Path.GetFileName(resumePath), remainingSteps = steps - step,
+                termsPermission = acceptTerms ? PermittedTermsGuidance : "No permission to accept application terms.",
                 task = "Fill this verified external employer application using the supplied candidate facts, letter and resume. " +
+                    "Use confirmed answers only for factual questions of the same meaning. Respect termsPermission. Never check legal declarations yourself, sign or attest on the candidate's behalf. " +
                     "Never register, log in, accept offers, enable marketing or guess screening answers. " +
                     "Use only fill/select/check/upload or harmless controls to open the form. " +
                     (send ? "Return submit only on the final native application control when all required answers are supported and the supplied PDF is attached. "
@@ -466,6 +576,8 @@ public sealed partial class BrowserWorkflowDriver
             {
                 var submitControl = await GetControlAsync(page, guard, observed, action.Target, ct);
                 if (!submitControl.Info.IsSubmit) return "Кнопка окончательной отправки не подтверждена.";
+                if (application.State == ApplicationState.AwaitingHumanAction)
+                    await VerifyResumedMaterialsAsync(submitControl.Locator, resumePath, application.CoverLetter, ct);
                 var actionUrl = await submitControl.Locator.EvaluateAsync<string?>("""
                     (el, expectedFile) => {
                       const f = el.form;
@@ -480,10 +592,12 @@ public sealed partial class BrowserWorkflowDriver
                 if (!File.Exists(resumePath) || !Uri.TryCreate(actionUrl, UriKind.Absolute, out var uri) ||
                     uri.GetLeftPart(UriPartial.Authority) != boundary.VerifiedOrigin)
                     return "Нельзя подтвердить адрес формы, обязательные поля или вложение PDF. Завершите вручную.";
-                await new BrowserSubmissionService(db, this).SubmitAsync(workflow, application, platform, candidate, vacancy, ct,
+                var attempted = false;
+                var attempt = await new BrowserSubmissionService(db, this).SubmitAsync(workflow, application, platform, candidate, vacancy, ct,
                     async beforeSubmit =>
                     {
                         await beforeSubmit();
+                        attempted = true;
                         boundary.SubmissionUrl = uri.GetComponents(UriComponents.HttpRequestUrl, UriFormat.UriEscaped);
                         try
                         {
@@ -498,11 +612,15 @@ public sealed partial class BrowserWorkflowDriver
                             ? new(false, (boundary.SubmissionHttpStatus is int status ? $"Внешняя форма вернула HTTP {status}. " : "") +
                                 "Внешняя отправка не подтверждена. Не отправляйте повторно.")
                             : new(true, page.Url + " | " + receipt);
-                    }, page.Url);
+                    }, page.Url, continuingHandoff: application.State == ApplicationState.AwaitingHumanAction);
+                if (attempted && attempt?.Outcome == "SubmissionUnknown" && !page.IsClosed &&
+                    new Uri(page.Url).GetLeftPart(UriPartial.Authority) == boundary.VerifiedOrigin)
+                    await PauseForHumanAsync(page, workflow, platform, vacancy, application, resumePath, true,
+                        observed.Snapshot.Text, true, true, "Внешняя площадка не подтвердила отправку.", ct);
                 return "Проверьте результат внешней отправки в статусе отклика.";
             }
             if (action.Action is "submit" or "finish" or "confirmed") return "Сохранён черновик формы. Проверьте заполненные и пустые поля, затем отправьте вручную.";
-            if (action.Action == "blocked") return "Нужно ваше решение: " + action.Reason;
+            if (action.Action == "blocked") return await RequestActionAsync("Нужно ваше решение: " + action.Reason);
             if (action.Action is "collect" or "navigate") return "Нужен переход или дополнительная проверка адреса. Продолжите вручную.";
             var control = observed.Snapshot.Controls.FirstOrDefault(x => x.Id == action.Target);
             if (control is { IsSubmit: true } || action.Action == "click" && control is { MaySubmit: true } &&
@@ -574,6 +692,9 @@ public sealed partial class BrowserWorkflowDriver
                 }
                 var native = nativeGuard.Allows(request.Url);
                 var write = request.Method is not ("GET" or "HEAD" or "OPTIONS");
+                if (!Locked && VerifiedOrigin != null && targetPage == page && request.Frame != page.MainFrame &&
+                    HumanActionTab.IsChallengeProvider(request.Url))
+                { await route.FallbackAsync(); return; }
                 if (Locked && (request.IsNavigationRequest || write)) { await route.AbortAsync(); return; }
                 if (write && request.Frame == targetPage.MainFrame && await HandleHireHiContactAsync(route)) return;
                 if (write && SubmissionUrl != null)

@@ -8,13 +8,13 @@ public static class WorkflowEndpoints
     public static void MapWorkflowEndpoints(this WebApplication app)
     {
         app.MapPost("/api/internal/workflows/{id:guid}/browser-run", async
-            (Guid id, Guid? vacancyId, bool? preparationOnly, bool? outsideAgeLimit, HttpContext context, JobFlowDb db, JobSearchWorkflow workflow, CancellationToken ct) =>
+            (Guid id, Guid? vacancyId, bool? preparationOnly, bool? outsideAgeLimit, bool? recoverInterrupted, HttpContext context, JobFlowDb db, JobSearchWorkflow workflow, CancellationToken ct) =>
         {
             if (context.Connection.RemoteIpAddress is { } remote && !System.Net.IPAddress.IsLoopback(remote))
                 return Results.StatusCode(403);
             var definition = await db.Set<WorkflowDefinition>().AsNoTracking().SingleAsync(x => x.Id == id, ct);
             if (definition.ExecutionMode != "browser") throw new ArgumentException("This endpoint runs browser workflows only.");
-            return Results.Ok(await workflow.RunAsync(id, ct, vacancyId, preparationOnly == true, outsideAgeLimit == true));
+            return Results.Ok(await workflow.RunAsync(id, ct, vacancyId, preparationOnly == true, outsideAgeLimit == true, recoverInterrupted == true));
         });
         app.MapGet("/api/application-attempts",async(JobFlowDb db)=>await db.Set<ApplicationAttempt>().AsNoTracking().OrderByDescending(x=>x.CreatedAt).ToListAsync());
         app.MapPost("/api/applications/{id:guid}/test-submit",async(Guid id,TestSubmissionInput input,TestSubmissionService service,CancellationToken ct)=>Results.Ok(await service.SubmitAsync(id,input.IdempotencyKey,input.Revision,ct)));
@@ -36,6 +36,9 @@ public static class WorkflowEndpoints
         });
         app.MapGet("/api/workflows", async (JobFlowDb db) => await db.Set<WorkflowDefinition>().AsNoTracking().ToListAsync());
         app.MapGet("/api/workflow-runs", async (JobFlowDb db) => await db.Set<WorkflowRun>().AsNoTracking().OrderByDescending(x => x.CreatedAt).Take(200).ToListAsync());
+        app.MapGet("/api/workflow-progress", WorkflowProgress.ReadAsync);
+        app.MapGet("/api/workflow-runs/{id:guid}/usage", async (Guid id, JobFlowDb db, CancellationToken ct) =>
+            await WorkflowUsage.ReportAsync(db, id, ct) is { } report ? Results.Ok(report) : Results.NotFound());
         app.MapGet("/api/agent-templates", () => AgentTemplates.All);
         app.MapGet("/api/agent-model-policy", async (ICliModelCatalog catalog, CancellationToken ct) =>
         {
@@ -79,7 +82,7 @@ public static class WorkflowEndpoints
             var now = DateTime.UtcNow;
             // Keep one durable pending run, independently of a lease on the current run.
             var added = await db.Tasks.Where(x => x.Id == task.Id && !x.RunRequested)
-                .ExecuteUpdateAsync(s => s.SetProperty(x => x.RunRequested, true).SetProperty(x => x.NextRunAt, now)
+                .ExecuteUpdateAsync(s => s.SetProperty(x => x.RemovedAt, (DateTime?)null).SetProperty(x => x.RunRequested, true).SetProperty(x => x.NextRunAt, now)
                     .SetProperty(x => x.FailureCount, 0), ct);
             return Results.Ok(new { queued = true, taskId = task.Id, alreadyQueued = added == 0 });
         });

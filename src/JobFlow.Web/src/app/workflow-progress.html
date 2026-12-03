@@ -1,0 +1,46 @@
+@if (rows().length) {
+  <section class="workflow-progress" aria-labelledby="workflow-progress-title">
+    <h2 id="workflow-progress-title">Статус workflow</h2>
+    @for (row of rows(); track row['id']) {
+      <article class="progress-row">
+        <header>
+          <h3>{{row['name']}}</h3>
+          @if (row['searchRunId']) {
+            <a [href]="'#workflow-runs?record='+row['searchRunId']+'&action=details'">История прогона</a>
+          }
+        </header>
+        @if (row['searchStatus']) {
+          <p class="search-state">
+            Прогон: {{runLabels[row['searchStatus']] ?? row['searchStatus']}}
+            @if (row['searchStatus'] === 'Running' && stageLabels[row['searchStage']]) {
+              · {{stageLabels[row['searchStage']]}}
+            }
+            @if (row['searchFinishedAt']) { · {{time(row['searchFinishedAt'], true)}} }
+          </p>
+        }
+        @if (row['searchQueued']) {<p>Следующий поиск в очереди.</p>}
+        @if (row['runningVacancy']) {
+          <p class="active-task" role="status">
+            <strong>Сейчас в работе:</strong> {{row['runningVacancy']}}
+            @if (stageLabels[row['runningStage']]) { · {{stageLabels[row['runningStage']]}} }
+          </p>
+        } @else if (row['queueActive']) {
+          <p role="status">Подготовка сохранённых вакансий в очереди.</p>
+        } @else if (row['found'] && row['searchStatus'] !== 'Running') {
+          <p>{{row['remaining'] ? 'Подготовка не запущена. Остались вакансии без результата.' : 'Обработка найденных вакансий завершена.'}}</p>
+        }
+        @if (row['found']) {
+          <dl class="outcomes">
+            <div><dt>Найдено</dt><dd>{{row['found']}}</dd></div>
+            <div><dt>Готово к проверке</dt><dd>{{row['prepared']}}</dd></div>
+            <div><dt>Отправлено</dt><dd>{{row['sent']}}</dd></div>
+            <div><dt>Отклонено</dt><dd>{{row['rejected']}}</dd></div>
+            <div><dt>Пропущено</dt><dd>{{row['skipped']}}</dd></div>
+            <div><dt>Требуют внимания</dt><dd>{{row['attention']}}</dd></div>
+            <div><dt>Без результата</dt><dd>{{row['remaining']}}</dd></div>
+          </dl>
+        }
+      </article>
+    }
+  </section>
+}

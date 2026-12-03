@@ -7,7 +7,7 @@ public static class JournalApproval
     public const string NoPriorJournal = "NoPriorJournalDeclared";
     public const string SourceChanged = "JournalSourceChanged";
 
-    // Normal search workflows keep the import gate. An explicit ready-only run can use this declaration.
+    // The profile's explicit no-prior-journal declaration applies to both submission paths.
     public static IQueryable<Integration> Pending(JobFlowDb db) =>
         db.Set<Integration>().Where(source => (source.Kind == "csv" || source.Kind == "google-sheets") &&
             !source.ImportConfirmed &&

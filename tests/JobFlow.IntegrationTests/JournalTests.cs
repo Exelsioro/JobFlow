@@ -51,14 +51,15 @@ public class JournalTests
     [Fact] public async Task GmailReadsTextAndDeduplicatesMessages()
     {
         await using var fixture=await Fixture.Create();
-        fixture.Integration.Kind="gmail";fixture.Integration.Endpoint="https://gmail.googleapis.com/gmail/v1/users/me/messages?q=subject%3Ainterview";fixture.Integration.Enabled=true;
+        fixture.Integration.Kind="gmail";fixture.Integration.Endpoint="https://gmail.googleapis.com/gmail/v1/users/me/messages?q=applying";fixture.Integration.Enabled=true;
         await fixture.Db.SaveChangesAsync();
         using var http=new HttpClient(new GmailHandler());
         var service=new RemoteIntegrationService(fixture.Db,new SecretStore(fixture.Root),http);
         await service.PullAsync(fixture.Integration.Id,default);await service.PullAsync(fixture.Integration.Id,default);
-        var feedback=await fixture.Db.Set<FeedbackEvent>().SingleAsync();Assert.Equal("Interview",feedback.Subject);
+        var feedback=await fixture.Db.Set<FeedbackEvent>().SingleAsync();Assert.Equal("Update from our team",feedback.Subject);
         Assert.Contains("https://hh.ru/vacancy/123", feedback.Body);
-        Assert.Contains("Interview invitation", feedback.Body);
+        Assert.DoesNotContain("https://hh.ru/vacancy/old", feedback.Body);
+        Assert.Equal("Rejection", feedback.Category);
     }
     [Fact]
     public async Task SheetsExportRequiresFreshPreviewAndUsesRawValues()
@@ -151,7 +152,7 @@ public class JournalTests
         var db = fixture.Db;
         var integration = fixture.Integration;
         integration.Kind = "gmail";
-        var app = await AddApplication(fixture, "one");
+        var app = await AddApplication(fixture, "123");
         var agent = new MailAgent();
         if (useAgent)
         {
@@ -163,12 +164,16 @@ public class JournalTests
         var exact = new FeedbackEvent
         {
             CandidateProfileId = integration.CandidateProfileId, IntegrationId = integration.Id, SourceEventId = "one",
-            Subject = "Interview invitation", Body = "https://hh.ru/vacancy/one?from=email", ReceivedAt = DateTime.UtcNow.AddSeconds(1)
+            Subject = "Update from our team",
+            Body = (useAgent ? new string('x', 5000) + "\nWe decided to move forward with other candidates." : "We invite you to an interview.") +
+                "\nhttps://hh.ru/vacancy/123?from=email", ReceivedAt = DateTime.UtcNow.AddSeconds(1)
         };
         var ambiguous = new FeedbackEvent
         {
             CandidateProfileId = integration.CandidateProfileId, IntegrationId = integration.Id, SourceEventId = "two",
-            Subject = "Interview invitation", Body = "No vacancy reference", ReceivedAt = exact.ReceivedAt
+            Subject = "Update from our team",
+            Body = "Thanks for your time.\n\nOn Monday the recruiter wrote:\nWe decided to move forward with other candidates.\nhttps://hh.ru/vacancy/123",
+            ReceivedAt = exact.ReceivedAt
         };
         db.AddRange(exact, ambiguous);
         await db.SaveChangesAsync();
@@ -180,7 +185,29 @@ public class JournalTests
         Assert.Equal(expected, (await db.Set<EmployerInteraction>().SingleAsync()).Category);
         Assert.False(exact.NeedsAction);
         Assert.True(ambiguous.NeedsAction);
+        Assert.Equal(useAgent ? "Uncertain" : "Other", ambiguous.Category);
         Assert.Equal(useAgent ? 2 : 0, agent.Calls);
+    }
+
+    [Fact]
+    public async Task GmailRecognizesAnExplicitJobBoardRejectionSubjectWithGenericBody()
+    {
+        await using var fixture = await Fixture.Create();
+        var integration = fixture.Integration;
+        integration.Kind = "gmail";
+        var message = new FeedbackEvent
+        {
+            CandidateProfileId = integration.CandidateProfileId, IntegrationId = integration.Id,
+            Subject = "Работодатель не готов  пригласить вас", Body = "Вы можете подобрать другие вакансии"
+        };
+        fixture.Db.Add(message);
+        await fixture.Db.SaveChangesAsync();
+
+        await new FeedbackProcessing(fixture.Db, new MailAgent()).ProcessAsync(integration, default);
+        Assert.Equal("Rejection", message.Category);
+        Assert.True(message.Analyzed);
+        Assert.True(message.NeedsAction);
+        Assert.Empty(await fixture.Db.Set<EmployerInteraction>().ToArrayAsync());
     }
 
     [Fact]
@@ -267,8 +294,10 @@ public class JournalTests
         public Task<JobFlow.Application.AgentExecutionResult> ExecuteAsync(JobFlow.Application.AgentExecutionRequest request, CancellationToken ct)
         {
             Calls++;
-            Assert.Contains("Interview invitation", request.Input);
-            return Task.FromResult(new JobFlow.Application.AgentExecutionResult(Guid.NewGuid(), "Succeeded", """{"category":"Rejection"}"""));
+            Assert.Contains("Update from our team", request.Input);
+            Assert.DoesNotContain("On Monday", request.Input);
+            return Task.FromResult(new JobFlow.Application.AgentExecutionResult(Guid.NewGuid(), "Succeeded",
+                """{"category":"Rejection","evidence":"We decided to move forward with other candidates."}"""));
         }
     }
 
@@ -327,9 +356,12 @@ public class JournalTests
             if (request.RequestUri!.AbsolutePath.EndsWith("/m1"))
             {
                 Assert.Equal("?format=full", request.RequestUri.Query);
-                var data = Convert.ToBase64String(Encoding.UTF8.GetBytes("""<a href="https://hh.ru/vacancy/123">Interview invitation</a>"""))
+                var data = Convert.ToBase64String(Encoding.UTF8.GetBytes("""
+                    <p>We decided to move forward with other candidates.</p><a href="https://hh.ru/vacancy/123">Your application</a>
+                    <div class="gmail_quote"><a href="https://hh.ru/vacancy/old">We invite you to an interview</a></div>
+                    """))
                     .TrimEnd('=').Replace('+', '-').Replace('/', '_');
-                body = $$$$"""{"id":"m1","snippet":"Synthetic feedback","internalDate":"1794736800000","payload":{"mimeType":"text/html","headers":[{"name":"Subject","value":"Interview"}],"body":{"data":"{{{{data}}}}"}}}""";
+                body = $$$$"""{"id":"m1","snippet":"Synthetic feedback","internalDate":"1794736800000","payload":{"mimeType":"text/html","headers":[{"name":"Subject","value":"Update from our team"}],"body":{"data":"{{{{data}}}}"}}}""";
             }
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK){Content=new StringContent(body,Encoding.UTF8,"application/json")});
         }

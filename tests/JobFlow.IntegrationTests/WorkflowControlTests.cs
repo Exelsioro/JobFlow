@@ -395,6 +395,120 @@ public class WorkflowControlTests
         Assert.Equal("Job 0", f.Browser.Read[0].Title); // First observed result, not last inserted row.
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ExpiredWorkflowLeaseResumesOnlyWhenAllDiscoveryWasSaved(bool discoveryComplete)
+    {
+        await using var f = await Fixture.CreateAsync();
+        var w = f.Workflow;
+        w.VacancySource = "search-and-saved";
+        w.MaxVacancyChecksPerRun = 2;
+        var unfinished = SavedVacancy(f.Platforms[0], "unfinished");
+        var skipped = SavedVacancy(f.Platforms[0], "already-skipped");
+        var fresh = SavedVacancy(f.Platforms[1], "new");
+        var prior = new WorkflowRun { WorkflowDefinitionId = w.Id, CandidateProfileId = w.CandidateProfileId,
+            Stage = "Evaluation", Checked = 2, Skipped = 1, Discovered = 7 };
+        f.Db.AddRange(unfinished, skipped, fresh, prior);
+        void Trace(string action, object details) => f.Db.Audit.Add(new AuditEvent { EntityId = prior.Id,
+            EntityType = nameof(WorkflowRun), Action = action,
+            Details = JsonSerializer.Serialize(new { details }, new JsonSerializerOptions(JsonSerializerDefaults.Web)) });
+        Trace("WorkflowStarted", new { w.ExecutionMode, w.VacancySource, w.ApplicationStatusFilter, w.EvaluationResultFilter, w.AutoSubmit,
+            w.ResumeMode, w.FreshnessDays, outsideAgeLimit = false, w.MaxApplicationsPerRun, w.MaxVacancyChecksPerRun,
+            w.MaxVacanciesPerPlatform, w.MaxBrowserSteps, platformIds = w.SelectedPlatforms() });
+        foreach (var platform in f.Platforms.Take(discoveryComplete ? 2 : 1))
+            Trace("WorkflowDiscoveryCompleted", new { platformId = platform.Id });
+        Trace("WorkflowVacancySkipped", new { vacancyId = skipped.Id });
+        Trace("WorkflowVacancyCheckStarted", new { vacancyId = unfinished.Id });
+        await f.Db.SaveChangesAsync();
+        f.Browser.ExpectedDiscoveries = discoveryComplete ? 0 : 2;
+        var run = await new JobSearchWorkflow(f.Db, new Evaluator(), f.Browser, monitorWithinSearch: false)
+            .RunAsync(w.Id, default, null, false, false, recoverInterrupted: true);
+        Assert.Equal("Succeeded", run.Status);
+        Assert.Equal(2, run.Checked);
+        Assert.Equal(f.Browser.ExpectedDiscoveries, f.Browser.Discovered.Count);
+        if (discoveryComplete)
+        {
+            Assert.Equal(prior.Id, run.Id);
+            Assert.Equal(7, run.Discovered);
+            Assert.Equal(unfinished.Id, Assert.Single(f.Browser.Read).Id);
+            Assert.True(await f.Db.Audit.AnyAsync(e => e.EntityId == run.Id && e.Action == "WorkflowResumedAfterRestart"));
+        }
+        else
+        {
+            Assert.NotEqual(prior.Id, run.Id);
+            await f.Db.Entry(prior).ReloadAsync();
+            Assert.Equal("Interrupted", prior.Status);
+        }
+    }
+
+    [Fact]
+    public async Task TransientDiscoveryFailureResumesOnlyTheUnfinishedPlatform()
+    {
+        await using var f = await Fixture.CreateAsync();
+        f.Workflow.VacancySource = "search-and-saved";
+        f.Workflow.MaxVacancyChecksPerRun = 1;
+        f.Browser.DiscoveryFailurePlatform = f.Platforms[1].Id;
+        f.Browser.DiscoveryException = new ModelProviderException("timeout", "Synthetic deadline", true);
+        await f.Db.SaveChangesAsync();
+        await Assert.ThrowsAsync<ModelProviderException>(() => f.RunAsync());
+        var old = await f.Db.Set<WorkflowRun>().SingleAsync();
+        Assert.Equal(3, old.Discovered);
+        f.Browser.DiscoveryException = null;
+        f.Browser.ExpectedDiscoveries = 3;
+        var resumed = await new JobSearchWorkflow(f.Db, new Evaluator(), f.Browser, monitorWithinSearch: false)
+            .RunAsync(f.Workflow.Id, default, null, false, false, recoverInterrupted: true);
+        Assert.Equal(old.Id, resumed.Id);
+        Assert.Equal(6, resumed.Discovered);
+        Assert.Equal(1, resumed.Prepared);
+        Assert.Equal(new[] { f.Platforms[0].Id, f.Platforms[1].Id, f.Platforms[1].Id }, f.Browser.Discovered);
+    }
+
+    [Fact]
+    public async Task RetryAfterProviderStopDoesNotRepeatSearchOrCountIncompleteVacancyTwice()
+    {
+        await using var f = await Fixture.CreateAsync();
+        f.Workflow.VacancySource = "search-and-saved";
+        f.Workflow.MaxVacancyChecksPerRun = 1;
+        f.Browser.DiscoveryFailurePlatform = f.Platforms[0].Id;
+        f.Browser.DiscoveryException = new InvalidOperationException("First source unavailable");
+        f.Browser.ReadException = new ModelProviderException("rate_limit", "Synthetic quota");
+        await f.Db.SaveChangesAsync();
+        await Assert.ThrowsAsync<ModelProviderException>(() => f.RunAsync());
+        var old = await f.Db.Set<WorkflowRun>().SingleAsync();
+        Assert.Equal(1, old.Checked);
+        f.Browser.ReadException = null;
+        var resumed = await new JobSearchWorkflow(f.Db, new Evaluator(), f.Browser, monitorWithinSearch: false)
+            .RunAsync(f.Workflow.Id, default, null, false, false, recoverInterrupted: true);
+        Assert.Equal(old.Id, resumed.Id);
+        Assert.Equal("NeedsAttention", resumed.Status);
+        Assert.Equal(1, resumed.Checked);
+        Assert.Equal(1, resumed.Prepared);
+        Assert.Equal(2, f.Browser.Discovered.Count);
+        Assert.Equal(f.Browser.Read[0].Id, f.Browser.Read[1].Id);
+    }
+
+    [Fact]
+    public async Task UsageReportSeparatesMissingCountersAndOnlyCountsCallsForThisRun()
+    {
+        await using var f = await Fixture.CreateAsync();
+        var run = new WorkflowRun { WorkflowDefinitionId = f.Workflow.Id, CandidateProfileId = f.Workflow.CandidateProfileId };
+        f.Db.Add(run);
+        void AddCall(Guid? workflowRunId, ModelTokenUsage? tokenUsage)
+            => f.Db.Audit.Add(new AuditEvent { Action = "AgentExecutionCompleted",
+                Details = JsonSerializer.Serialize(new { workflowRunId, tokenUsage, operation = "Evaluation", model = "test-model",
+                    reasoning = "medium", status = tokenUsage == null ? "Failed" : "Succeeded" }) });
+        AddCall(run.Id, new(500, 200, 80));
+        AddCall(run.Id, null);
+        AddCall(Guid.NewGuid(), new(1000, 0, 1000));
+        await f.Db.SaveChangesAsync();
+        var report = JsonSerializer.SerializeToElement(await WorkflowUsage.ReportAsync(f.Db, run.Id));
+        Assert.Equal(2, report.GetProperty("calls").GetInt32());
+        Assert.Equal(1, report.GetProperty("missingTokenCounts").GetInt32());
+        Assert.Equal(500, report.GetProperty("tokens").GetProperty("InputTokens").GetInt64());
+        Assert.Equal(JsonValueKind.Null, report.GetProperty("tokensPerEvaluation").ValueKind);
+    }
+
     [Fact]
     public async Task ConfiguredCheckBudgetStopsProcessingWithoutSkippingSourceDiscovery()
     {
@@ -814,6 +928,7 @@ public class WorkflowControlTests
         public bool FailFirstRead { get; set; }
         public Exception? ReadException { get; set; }
         public Exception? DiscoveryException { get; set; }
+        public Guid? DiscoveryFailurePlatform { get; set; }
         public bool Closed { get; private set; }
         public Func<Task>? OnBegin { get; set; }
         public async Task<IAsyncDisposable> BeginRunAsync(WorkflowDefinition workflow, CancellationToken ct)
@@ -824,7 +939,8 @@ public class WorkflowControlTests
         public Task<IReadOnlyList<Vacancy>> DiscoverAsync(WorkflowDefinition workflow, JobPlatform platform, CandidateProfile candidate, CancellationToken ct)
         {
             Discovered.Add(platform.Id);
-            if(DiscoveryException!=null)throw DiscoveryException;
+            if (DiscoveryException != null && (DiscoveryFailurePlatform == null || DiscoveryFailurePlatform == platform.Id))
+                throw DiscoveryException;
             return Task.FromResult<IReadOnlyList<Vacancy>>(Enumerable.Range(0, 3).Select(i => new Vacancy {
                 JobPlatformId = platform.Id, ExternalId = i.ToString(), Title = "Job " + i, Url = platform.Url + "jobs/" + i }).ToArray());
         }

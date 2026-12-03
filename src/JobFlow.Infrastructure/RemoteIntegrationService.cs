@@ -16,6 +16,19 @@ public sealed class RemoteIntegrationService(JobFlowDb db, SecretStore secrets, 
         ct=deadline.Token;
         try
         {
+            if (integration.Kind == "browser-inbox")
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:5272/inbox/{id}");
+                request.Headers.Add("X-JobFlow-Client", "local-ui");
+                using var result = await http.SendAsync(request, ct);
+                var payload = await result.Content.ReadAsStringAsync(ct);
+                if (!result.IsSuccessStatusCode) throw new InvalidOperationException("Чтение откликов в браузере не выполнено: " + payload[..Math.Min(600, payload.Length)]);
+                var summary = JsonSerializer.Deserialize<JsonElement>(payload);
+                integration.LastStatus = "Succeeded";
+                integration.LastCheckedAt = DateTime.UtcNow;
+                await db.SaveChangesAsync(ct);
+                return summary;
+            }
             var headers=await new GoogleOAuth(secrets).HeadersAsync(integration,http,ct);
             if(integration.Kind=="google-sheets")
             {
@@ -111,12 +124,14 @@ public sealed class RemoteIntegrationService(JobFlowDb db, SecretStore secrets, 
             await db.SaveChangesAsync(ct);
             return new { added, checkedAt = integration.LastCheckedAt };
         }
-        catch
+        catch (Exception ex)
         {
             foreach (var entry in db.ChangeTracker.Entries().Where(x => x.Entity is JobApplication or EmployerInteraction or AuditEvent or FeedbackEvent &&
                 x.State is EntityState.Added or EntityState.Modified).ToList()) entry.State = EntityState.Detached;
             await db.Entry(integration).ReloadAsync(CancellationToken.None);
             await db.Set<Integration>().Where(x=>x.Id==id).ExecuteUpdateAsync(s=>s.SetProperty(x=>x.LastStatus,"Failed"),CancellationToken.None);
+            if (integration.Kind == "browser-inbox")
+                throw new InvalidOperationException(ct.IsCancellationRequested ? "Истекло время проверки кабинета площадки." : ex.Message, ex);
             ct.ThrowIfCancellationRequested();
             throw new InvalidOperationException("Source check failed. Check the endpoint, credentials and mail agent configuration.");
         }

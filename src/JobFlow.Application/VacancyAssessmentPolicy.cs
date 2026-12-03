@@ -12,6 +12,7 @@ public static class VacancyAssessmentPolicy
         """;
 
     public const string Evaluation = """
+        Reuse the candidate's confirmed factual answers in their dossier when they answer the same requirement; do not ask the same question again. Keep commercial experience separate from study, and preserve technology, duration and qualifications. An answer is not proof of any broader claim, signature or consent.
         Assess overall suitability for the work, not perfect keyword or checklist coverage. Separate core responsibilities and genuinely mandatory requirements from preferred/nice-to-have qualifications.
         Weigh confirmed core skills, supplied personal projects and transferable experience. A senior title or exact tenure threshold alone is not proof of a poor fit; do not turn project work into commercial experience or infer missing duration/proficiency.
         Reject for a clear substantive mismatch or a confirmed conflict with hard candidate constraints; explain that conflict with supplied evidence. Absence of a fact in the dossier is uncertainty, not proof that the candidate lacks the ability.

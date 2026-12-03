@@ -3,6 +3,9 @@ export type Field = {key:string;label:string;type?:string;options?:string[];sour
 export type Section = {key:string;title:string;description:string;columns?:string[];fields?:Field[]};
 
 export const workspaceSections: Section[] = [
+    {key:'profile-answers',title:'Подтверждённые ответы',description:'Факты, которые можно использовать в других вакансиях этого профиля. Указывайте опыт и условия работы, а не согласия или личные заверения.',columns:['question','answer','candidateProfileId'],fields:[
+      {key:'candidateProfileId',label:'Профиль',type:'select',source:'profiles',required:true},
+      {key:'question',label:'Вопрос',required:true},{key:'answer',label:'Подтверждённый вами ответ',type:'textarea',required:true}]},
     {key:'services',title:'Службы',description:'Поиск и мониторинг работают независимо. Пауза запрещает новые задания; остановка прерывает текущую работу и завершает процесс.',columns:['role','status','heartbeatAt','processId']},
     {key:'notifications',title:'Уведомления',description:'Итоги проверок, ответы работодателей и действия, требующие вашего внимания.',columns:['title','kind','message','createdAt','readAt']},
     {key:'workflows',title:'Workflow',description:'Выберите новый поиск, сохранённые вакансии или объединённую очередь. Агент проверяет актуальность, оценивает соответствие, готовит письмо и резюме. Отправкой управляет настройка автоотправки; почту проверяет отдельная служба.',columns:['name','executionMode','vacancySource','jobPlatformIds','autoSubmit','enabled'],fields:[
@@ -20,7 +23,7 @@ export const workspaceSections: Section[] = [
       {key:'instructions',label:'Инструкции службы поиска для каждого вызова агента',type:'textarea'},
       {key:'evaluationAgentId',label:'AI-оценка (необязательно)',type:'select',source:'agents'},{key:'letterAgentId',label:'AI-письмо (необязательно)',type:'select',source:'agents'},
       {key:'autoSubmit',label:'Автоматически отправлять вакансии с решением AI «Proceed»; неопределённые оставить на проверку',type:'checkbox'},
-      {key:'submitExternalApplications',label:'Отправлять внешние вакансии',type:'checkbox',help:'Только для готовых откликов. Если выключено, внешняя форма сохраняется для ручной отправки. Если включено, JobFlow отправляет только после проверки сайта и формы.'},
+      {key:'submitExternalApplications',label:'Отправлять на исходной площадке или сайте работодателя',type:'checkbox',help:'Площадки workflow задают поиск. Сайт назначения не нужно добавлять: JobFlow проверит работодателя и вакансию перед заполнением. Отправка возможна после положительной оценки или одобрения готового отклика.'},
       {key:'maxVacanciesPerPlatform',label:'Собирать с каждой площадки (1–200)',type:'number',required:true,min:1,max:200,help:'Ссылки сохраняются в «Вакансии». Поиск проходит по всем выбранным площадкам.'},
       {key:'maxVacancyChecksPerRun',label:'Проверять вакансий за запуск (1–500)',type:'number',required:true,min:1,max:500,help:'Включает отклонённые вакансии и ошибки. Проверки чередуются между площадками.'},
       {key:'maxApplicationsPerRun',label:'Готовить откликов за запуск (1–50)',type:'number',required:true,min:1,max:50,help:'Лимит успешно подготовленных откликов. Ошибки его не расходуют. Общее время задания задаётся в Планировщике.'},
@@ -43,7 +46,7 @@ export const workspaceSections: Section[] = [
     {key:'accounts',title:'Аккаунты площадок',description:'Связи профиля кандидата, площадки и браузера. Внешний ID резюме задаётся вручную; его актуальность не подтверждена площадкой.',columns:['candidateProfileId','jobPlatformId','browserProfileId','externalResumeId'],fields:[{key:'candidateProfileId',label:'Профиль',type:'select',source:'profiles',required:true},{key:'jobPlatformId',label:'Площадка',type:'select',source:'platforms',required:true},{key:'browserProfileId',label:'Браузерный профиль',type:'select',source:'browser-profiles'},{key:'externalResumeId',label:'ID резюме на площадке'}]},
     {key:'platforms',title:'Площадки',description:'Настройте поиск и режим браузера для каждой площадки. Нажмите «Авторизоваться» в её строке, чтобы войти через сохранённый браузерный профиль.',columns:['name','url','adapter','browserMode'],fields:[
       {key:'name',label:'Название',required:true},{key:'url',label:'URL',type:'url',required:true},
-      {key:'adapter',label:'Способ работы',type:'select',options:['browser','search-only','test-form','headhunter','greenhouse']},{key:'browserMode',label:'Режим браузера для workflow',type:'select',options:['inherit','headed','headless','new-headless']},{key:'geography',label:'География'},{key:'searchFilters',label:'Задача поиска для браузера / запрос HeadHunter / токен доски Greenhouse',type:'textarea'}]},
+      {key:'adapter',label:'Способ работы',type:'select',options:['browser','aggregator','search-only','test-form','headhunter','greenhouse']},{key:'browserMode',label:'Режим браузера для workflow',type:'select',options:['inherit','headed','headless','new-headless']},{key:'geography',label:'География'},{key:'searchFilters',label:'Задача поиска для браузера / запрос HeadHunter / токен доски Greenhouse',type:'textarea'}]},
     {key:'vacancies',title:'Вакансии',description:'Найденные и импортированные вакансии со ссылками и оценками для выбранного профиля. Удалённые из поиска записи сохраняются в архиве вместе с историей.',columns:['title','employer','url','applicationStatus','evaluationDecision','externalId','createdAt'],fields:[
       {key:'jobPlatformId',label:'Площадка',type:'select',source:'platforms',required:true},{key:'externalId',label:'ID на площадке',required:true},
       {key:'title',label:'Должность',required:true},{key:'employer',label:'Работодатель',required:true},{key:'url',label:'Ссылка',type:'url'},
@@ -72,17 +75,10 @@ export const workspaceSections: Section[] = [
  {key:'permissionsJson',label:'Разрешённые read-only инструменты, JSON-массив имён',type:'textarea',required:true},
  {key:'enabled',label:'Разрешить подключение к этому серверу',type:'checkbox'}]},
     {key:'browser-profiles',title:'Браузерные профили',description:'Сохранённая авторизация и текущий режим запущенного браузера. Ручной вход открывается в видимом Chromium; workflow использует режим выбранной площадки.',columns:['name','busy','browserMode'],fields:[{key:'name',label:'Название',required:true}]},
-    {key:'tasks',title:'Планировщик',description:'Задания выполняет Worker независимо от браузера. Интервалы считаются в UTC.',columns:['name','kind','intervalMinutes','enabled','nextRunAt'],fields:[
-      {key:'name',label:'Название',required:true},{key:'candidateProfileId',label:'Профиль',type:'select',source:'profiles',required:true},
-      {key:'kind',label:'Действие',type:'select',options:['HealthCheck','BrowserDryRun','Integration','Workflow']},{key:'intervalMinutes',label:'Интервал в минутах',type:'number',required:true},
-      {key:'scheduleKind',label:'Расписание: interval — интервал; daily — ежедневно; weekly — дни недели',type:'select',options:['interval','daily','weekly'],required:true},
-      {key:'localTime',label:'Время запуска в выбранном часовом поясе (ЧЧ:ММ)',type:'time',required:true},
-      {key:'daysOfWeek',label:'Дни недели через запятую: 0 — воскресенье, 1 — понедельник, …, 6 — суббота'},
-      {key:'integrationId',label:'Интеграция',type:'select',source:'integrations'},{key:'timeoutSeconds',label:'Время на весь запуск, секунды',type:'number',min:5,help:'Workflow: до 21600 секунд (6 часов). Другие задания: до 900 секунд (15 минут). 7200 секунд = 2 часа.'},{key:'maxRetries',label:'Повторы после ошибки (0–5)',type:'number'},
-      {key:'timeZone',label:'Часовой пояс IANA',required:true},{key:'enabled',label:'Включить расписание',type:'checkbox'}]},
+    {key:'tasks',title:'Планировщик',description:'Сервер запускает задания по расписанию, даже когда браузер закрыт.',columns:['name','kind','scheduleSummary','enabled','nextRunAt'],fields:[]},
     {key:'integrations',title:'Интеграции',description:'CSV и Google Sheets: импорт после подтверждения. Gmail и JSON: чтение событий без отправки ответов.',columns:['name','kind','lastStatus','importConfirmed','enabled'],fields:[
  {key:'name',label:'Название',required:true},{key:'candidateProfileId',label:'Профиль',type:'select',source:'profiles',required:true},
- {key:'kind',label:'Источник',type:'select',options:['csv','google-sheets','gmail','feedback-json','hh-status','hh-chats','status-json']},
+ {key:'kind',label:'Источник',type:'select',options:['csv','google-sheets','gmail','feedback-json','hh-status','hh-chats','status-json','browser-inbox']},
  {key:'jobPlatformId',label:'Площадка журнала или проверки статусов',type:'select',source:'platforms'},
  {key:'mailAgentId',label:'Модель разбора Gmail (через агента)',type:'select',source:'mail-agents'},
  {key:'instructions',label:'Инструкции службы мониторинга при вызове агента',type:'textarea'},

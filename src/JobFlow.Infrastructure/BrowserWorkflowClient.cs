@@ -7,7 +7,7 @@ namespace JobFlow.Infrastructure;
 
 public static class BrowserWorkflowClient
 {
-    public static async Task<WorkflowRun> RunAsync(Guid id, CancellationToken ct, Guid? vacancyId = null, bool preparationOnly = false, bool outsideAgeLimit = false)
+    public static async Task<WorkflowRun> RunAsync(Guid id, CancellationToken ct, Guid? vacancyId = null, bool preparationOnly = false, bool outsideAgeLimit = false, bool recoverInterrupted = false)
     {
         var baseUrl = Environment.GetEnvironmentVariable("JOBFLOW_API_URL") ?? "http://127.0.0.1:5271";
         if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri) || !uri.IsLoopback || uri.UserInfo.Length != 0 || uri.Scheme is not ("http" or "https"))
@@ -15,7 +15,7 @@ public static class BrowserWorkflowClient
         using var http = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
             { BaseAddress = uri, Timeout = Timeout.InfiniteTimeSpan };
         http.DefaultRequestHeaders.Add("X-JobFlow-Client", "local-ui");
-        var suffix = preparationOnly ? $"?vacancyId={vacancyId:D}&preparationOnly=true" + (outsideAgeLimit ? "&outsideAgeLimit=true" : "") : "";
+        var suffix = preparationOnly ? $"?vacancyId={vacancyId:D}&preparationOnly=true" + (outsideAgeLimit ? "&outsideAgeLimit=true" : "") : recoverInterrupted ? "?recoverInterrupted=true" : "";
         using var response = await http.PostAsJsonAsync($"/api/internal/workflows/{id}/browser-run{suffix}", new { }, ct);
         if (!response.IsSuccessStatusCode)
         {

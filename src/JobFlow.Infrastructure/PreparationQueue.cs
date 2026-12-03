@@ -66,6 +66,7 @@ public sealed class PreparationQueue(JobFlowDb db)
             task = new ScheduledTask { Kind = "PrepareApplication", CandidateProfileId = workflow.CandidateProfileId, VacancyId = vacancyId };
             db.Add(task);
         }
+        task.RemovedAt = null;
         task.WorkflowDefinitionId = workflowId; task.Name = vacancy.Title; task.Enabled = false; task.RunRequested = true;
         task.PrepareOutsideAgeLimit = outsideAgeLimit;
         task.NextRunAt = DateTime.UtcNow; task.TimeoutSeconds = 2400; task.MaxRetries = 0; task.FailureCount = 0; task.CancelRequested = false;

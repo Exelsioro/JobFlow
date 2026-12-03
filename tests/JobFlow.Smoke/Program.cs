@@ -7,6 +7,11 @@ using Microsoft.Playwright;
 
 var root = Directory.GetCurrentDirectory();
 if (!File.Exists(Path.Combine(root, "JobFlow.slnx"))) throw new InvalidOperationException("Run from the repository root.");
+if (args.FirstOrDefault() == "--compare-resume-drafts")
+{
+    await ResumeDraftComparison.RunAsync(args[1..]);
+    return;
+}
 if (args.Contains("--workspace-ui"))
 {
     await WorkspaceUiSmoke.RunAsync(root);

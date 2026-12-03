@@ -779,6 +779,42 @@ namespace JobFlow.Infrastructure.Migrations
                     b.ToTable("PlatformAccount");
                 });
 
+            modelBuilder.Entity("JobFlow.Domain.ProfileAnswer", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Answer")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("CandidateProfileId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Question")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("QuestionKey")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("Revision")
+                        .IsConcurrencyToken()
+                        .HasColumnType("INTEGER");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("CandidateProfileId", "QuestionKey")
+                        .IsUnique();
+
+                    b.ToTable("ProfileAnswer");
+                });
+
             modelBuilder.Entity("JobFlow.Domain.Resume", b =>
                 {
                     b.Property<Guid>("Id")
@@ -873,7 +909,6 @@ namespace JobFlow.Infrastructure.Migrations
 
             modelBuilder.Entity("JobFlow.Domain.ScheduledTask", b =>
                 {
-                    b.Property<bool>("PrepareOutsideAgeLimit").HasColumnType("INTEGER");
                     b.Property<Guid>("Id")
                         .ValueGeneratedOnAdd()
                         .HasColumnType("TEXT");
@@ -926,6 +961,13 @@ namespace JobFlow.Infrastructure.Migrations
 
                     b.Property<DateTime>("NextRunAt")
                         .HasColumnType("TEXT");
+
+                    b.Property<DateTime?>("RemovedAt")
+                        .IsConcurrencyToken()
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("PrepareOutsideAgeLimit")
+                        .HasColumnType("INTEGER");
 
                     b.Property<bool>("RunRequested")
                         .HasColumnType("INTEGER");
@@ -1217,9 +1259,6 @@ namespace JobFlow.Infrastructure.Migrations
                     b.Property<bool>("AutoSubmit")
                         .HasColumnType("INTEGER");
 
-                    b.Property<bool>("SubmitExternalApplications")
-                        .HasColumnType("INTEGER");
-
                     b.Property<Guid?>("BrowserAgentId")
                         .HasColumnType("TEXT");
 
@@ -1313,6 +1352,9 @@ namespace JobFlow.Infrastructure.Migrations
                     b.Property<string>("RulesJson")
                         .IsRequired()
                         .HasColumnType("TEXT");
+
+                    b.Property<bool>("SubmitExternalApplications")
+                        .HasColumnType("INTEGER");
 
                     b.Property<string>("VacancySource")
                         .IsRequired()
@@ -1594,6 +1636,15 @@ namespace JobFlow.Infrastructure.Migrations
                         .WithMany()
                         .HasForeignKey("JobPlatformId")
                         .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("JobFlow.Domain.ProfileAnswer", b =>
+                {
+                    b.HasOne("JobFlow.Domain.CandidateProfile", null)
+                        .WithMany()
+                        .HasForeignKey("CandidateProfileId")
+                        .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
                 });
 

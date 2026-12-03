@@ -1,0 +1,54 @@
+<form #form="ngForm" (ngSubmit)="submit(form.valid)">
+  <h2>{{task['id']?'Настройки задания':'Новое задание'}}</h2>
+  <div class="fields">
+    <label>Название задания<input name="name" [(ngModel)]="task['name']" required></label>
+    <label>Профиль<select name="profile" [(ngModel)]="task['candidateProfileId']" (ngModelChange)="task['integrationId']=null" [disabled]="!!task['id']" required>
+      <option value="">Выберите профиль</option>
+      @for(profile of records['profiles'];track profile['id']){<option [value]="profile['id']">{{profile['name']}}</option>}
+    </select></label>
+    <label>Действие<select name="kind" [(ngModel)]="task['kind']" [disabled]="!!task['id']">
+      @for(kind of task['id']?[task['kind']]:['HealthCheck','BrowserDryRun','Integration'];track kind){<option [value]="kind">{{kinds[kind]||kind}}</option>}
+    </select></label>
+    @if(task['kind']==='Integration'){
+      <label>Источник<select name="source" [(ngModel)]="task['integrationId']" [disabled]="!!task['id']" required>
+        <option value="">Выберите источник</option>
+        @for(item of integrations;track item['id']){<option [value]="item['id']">{{item['name']}}</option>}
+      </select></label>
+    }@else if(workflowName){<div class="context">Связанный workflow<strong>{{workflowName}}</strong></div>}
+  </div>
+  <fieldset><legend>Когда запускать</legend>
+    <div class="modes" role="group" aria-label="Режим расписания">
+      @for(mode of modes;track mode.key){<button type="button" [attr.aria-pressed]="task['scheduleKind']===mode.key" (click)="task['scheduleKind']=mode.key">{{mode.label}}</button>}
+    </div>
+    @if(task['scheduleKind']==='interval'){
+      <label class="interval">Интервал между запусками, мин<input name="intervalMinutes" type="number" min="1" max="525600" required [(ngModel)]="task['intervalMinutes']"></label>
+    }@else{
+      @if(task['scheduleKind']==='weekly'){
+        <div class="days" role="group" aria-label="Дни запуска">@for(day of days;track day.id){
+          <button type="button" [attr.aria-pressed]="hasDay(day.id)" (click)="toggleDay(day.id)">{{day.label}}</button>
+        }</div>
+      }
+      <div class="fields">
+        <label>Время запуска<input type="time" name="localTime" required [(ngModel)]="task['localTime']"></label>
+        <label>Часовой пояс<input name="timeZone" required [(ngModel)]="task['timeZone']" list="schedule-zones" placeholder="Например, Europe/Minsk">
+          <datalist id="schedule-zones"><option value="Europe/Minsk"></option><option value="UTC"></option>@if(!['Europe/Minsk','UTC'].includes(localZone)){<option [value]="localZone"></option>}</datalist>
+          @if(task['timeZone']&&!validZone){<small>Часовой пояс не распознан.</small>}
+        </label>
+      </div>
+    }
+    <label class="enable"><input type="checkbox" name="enabled" [(ngModel)]="task['enabled']">Включить запуск по расписанию</label>
+    <p class="summary" role="status"><strong>{{scheduleDescription(task)}}</strong>
+      @if(!task['enabled']){<span>Расписание выключено. Автоматических запусков не будет.</span>}
+      @else if(task['scheduleKind']==='interval'){<span>Включая ночи и выходные, без привязки ко времени суток.</span>}
+    </p>
+  </fieldset>
+  <fieldset><legend>Ограничения одного запуска</legend>
+    <div class="fields">
+      <label>Максимальная длительность, сек<input name="timeoutSeconds" type="number" required min="5" [max]="timeoutMax" [(ngModel)]="task['timeoutSeconds']">
+        <small>От 5 сек до {{timeoutMax===21600?'6 ч':'15 мин'}}.@if(task['timeoutSeconds']>=60){ Сейчас: {{task['timeoutSeconds']/60}} мин.}</small>
+      </label>
+      <label>Повторы после ошибки<input name="maxRetries" type="number" required min="0" max="5" [(ngModel)]="task['maxRetries']"><small>От 0 до 5. При 0 повторов не будет.</small></label>
+    </div>
+  </fieldset>
+  <div class="buttons"><button type="submit" class="primary" [disabled]="!valid(form.valid)">Сохранить</button><button type="button" class="secondary" (click)="cancelled.emit()">Отмена</button></div>
+</form>

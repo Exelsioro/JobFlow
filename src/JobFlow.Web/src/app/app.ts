@@ -1,15 +1,21 @@
-import { Component, signal, computed, OnInit, OnDestroy, HostListener, ChangeDetectorRef, inject } from '@angular/core';
+import { Component, signal, computed, OnInit, OnDestroy, HostListener, ChangeDetectorRef, Injector, afterNextRender, inject } from '@angular/core';
 import { DomSanitizer } from '@angular/platform-browser';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { type Field, type Row, workspaceSections } from './workspace-sections';
+import { TaskScheduleEditor, scheduleDescription, taskKinds } from './task-schedule-editor';
 import { WorkspaceDashboard } from './workspace-dashboard';
+import { WorkflowProgress } from './workflow-progress';
+import { LiveNotifications } from './live-notifications';
 import { requestApi, readCollections } from './workspace-api';
 import { runStatusLabels, workspaceTime } from './workspace-format';
+import { vacancyBrief } from './vacancy-brief';
 type CliModel = {id:string;displayName:string;isDefault:boolean;defaultReasoningEffort:string;supportedReasoningEfforts:string[]};
 type CliModels = {models:CliModel[];defaultModel:string;fetchedAt:string};
-@Component({selector:'app-root',imports:[CommonModule,FormsModule,WorkspaceDashboard],templateUrl:'./app.html',styleUrl:'./app.css'})
+@Component({selector:'app-root',imports:[CommonModule,FormsModule,WorkspaceDashboard,TaskScheduleEditor,WorkflowProgress,LiveNotifications],templateUrl:'./app.html',styleUrl:'./app.css'})
 export class App implements OnInit, OnDestroy {
+  readonly scheduleDescription=scheduleDescription;
+  readonly taskKinds=taskKinds;
   modelCatalog=signal<CliModels|null>(null);modelsLoading=signal(false);modelsError=signal('');
   taskModelPolicy=signal<Row[]>([]);
   recommendedTaskModels(){return this.taskModelPolicy().filter(x=>x['taskType']===this.draft['taskType']);}
@@ -39,6 +45,7 @@ export class App implements OnInit, OnDestroy {
   async confirmDossier(row:Row){if(confirm('Заменить опыт, навыки, образование, языки и досье профиля этим предложением? Просмотрите его перед подтверждением.'))await this.command('dossier-proposals/'+row['id']+'/confirm');}
   safeLink(value:any){return typeof value==='string'&&/^https?:\/\//i.test(value)?value:null;}
   private readonly changeDetector=inject(ChangeDetectorRef);
+  private readonly injector=inject(Injector);
   section=signal('dashboard'); data=signal<Record<string,Row[]>>({});
   loading=signal(false); saving=signal(false); error=signal(''); message=signal(''); result=signal(''); editing=signal(false); query=signal('');
   private selectedProfile = signal('');
@@ -133,6 +140,10 @@ export class App implements OnInit, OnDestroy {
   async saveSecrets(){if(!this.secretConnection)return;await this.action(async()=>{await this.api((this.secretConnection!['kind']?'integrations/':'mcp/')+this.secretConnection!['id']+'/secrets','POST',JSON.parse(this.secretJson));this.secretJson='{}';this.secretConnection=null;this.message.set('Секреты сохранены отдельно от конфигурации.');});}
   draftApplication:Row|null=null; draftLetter='';
   applicationDetail=signal<Row|null>(null);applicationDetailLoading=signal(false);applicationDetailError=signal('');
+  readonly applicationVacancyBrief = computed(() => {
+    const vacancy = this.applicationDetail()?.['vacancy'];
+    return vacancy ? vacancyBrief(vacancy) : null;
+  });
   applicationStatusEditing=false;applicationNextState='';private applicationStatusRevision=0;
   applicationClarificationText='';clarificationOutsideAgeLimit=false;private clarificationDraftRevision:number|null=null;
   updateApplicationClarification(value:string){this.applicationClarificationText=value;this.clarificationDraftRevision=this.applicationDetail()?.['application'].revision??null;}
@@ -168,6 +179,13 @@ export class App implements OnInit, OnDestroy {
     if(opening){this.applicationDetail.set(null);this.applicationNextState='';this.applicationClarificationText='';this.clarificationOutsideAgeLimit=false;this.clarificationDraftRevision=null;}
     try{
       const detail=await this.api('applications/'+encodeURIComponent(id),'GET',undefined,request.signal);
+      if(detail.humanAction){
+        const handoff=detail.humanAction;
+        try{
+          const status=await this.api('applications/'+encodeURIComponent(id)+'/browser-draft/handoff?token='+encodeURIComponent(handoff.token),'GET',undefined,request.signal);
+          handoff.live=status.live;
+        }catch{handoff.live=null;}
+      }
       if(this.applicationRequest!==request||this.section()!=='applications'||this.recordId()!==id)return;
       const previous=this.applicationDetail()?.['application'];
       if(previous&&previous.revision!==detail.application.revision){
@@ -175,7 +193,17 @@ export class App implements OnInit, OnDestroy {
         if(this.applicationStatusEditing)this.message.set('Отклик обновился. Проверьте текущее состояние и выберите новый статус заново.');
       }
       this.applicationDetail.set(detail);this.applicationStatusRevision=detail.application.revision;
-      if(opening)setTimeout(()=>{document.querySelector('.application-view')?.scrollIntoView({block:'start'});(document.querySelector(this.applicationStatusEditing?'.application-status-editor select':'#application-view-title') as HTMLElement|null)?.focus();});
+      if(opening)afterNextRender(()=>{
+        if(this.section()!=='applications'||this.recordId()!==id)return;
+        const targets:Record<string,string>={handoff:'#human-action-title',materials:'#application-letter-title',
+          external:'#review-external-form',issue:'#application-attention-title',verify:'#human-action-title, .application-history summary'};
+        const selector=targets[this.routeAction()] || (this.applicationStatusEditing?'.application-status-editor select':'#application-view-title');
+        const target=document.querySelector<HTMLElement>(selector) ?? document.getElementById('application-view-title');
+        if(this.routeAction()==='verify' && target?.parentElement instanceof HTMLDetailsElement)target.parentElement.open=true;
+        if(this.routeAction())target?.scrollIntoView({block:'center'});
+        else document.querySelector('.application-view')?.scrollIntoView({block:'start'});
+        target?.focus({preventScroll:true});
+      },{injector:this.injector});
       this.data.update(data=>({...data,applications:(data['applications']??[]).map(row=>row['id']===id?{...detail.application,externalDraft:detail.externalDraft}:row)}));
     }catch(e){
       if(this.applicationRequest!==request)return;
@@ -199,11 +227,61 @@ export class App implements OnInit, OnDestroy {
       this.applicationStatusEditing=false;this.applicationNextState='';this.message.set('Статус отклика изменён.');
     });
   }
-  applicationStateHint(state:string){return ({Discovered:'Обработка ещё не началась.',Evaluating:'Workflow оценивает соответствие вакансии.',Drafting:'Готовятся письмо и резюме.',ReadyForReview:'Проверьте письмо, PDF и уточнения перед одобрением.',ReadyToSubmit:'Отклик одобрен. Отправка ещё не подтверждена.',Blocked:'Подготовка остановлена. Ниже указана причина.',Rejected:'Отклик отклонён.',Submitting:'Отправка выполняется. Не повторяйте её.',SubmissionUnknown:'Отправка была начата, но подтверждения нет. Сначала проверьте площадку.',Submitted:'Отправка подтверждена.',EmployerResponded:'Получен ответ работодателя.',Closed:'Работа с откликом завершена.',Skipped:'Вакансия пропущена при обработке.'} as Record<string,string>)[state]??'';}
-  applicationHistoryText(event:Row){if(event['action']==='StateChanged')return String(event['details']).split('->').map(x=>this.display('state',x.trim())).join(' → ');return event['action']==='BrowserApplicationBlocked'?'Подготовка остановлена: '+event['details']:event['details'];}
+  applicationStateHint(state:string){return ({AwaitingHumanAction:'Форма ждёт вашего действия в сохранённой вкладке.',Discovered:'Обработка ещё не началась.',Evaluating:'Workflow оценивает соответствие вакансии.',Drafting:'Готовятся письмо и резюме.',ReadyForReview:'Проверьте письмо, PDF и уточнения перед одобрением.',ReadyToSubmit:'Отклик одобрен. Отправка ещё не подтверждена.',Blocked:'Подготовка остановлена. Ниже указана причина.',Rejected:'Отклик отклонён.',Submitting:'Отправка выполняется. Не повторяйте её.',SubmissionUnknown:'Отправка была начата, но подтверждения нет. Сначала проверьте площадку.',Submitted:'Отправка подтверждена.',EmployerResponded:'Получен ответ работодателя.',Closed:'Работа с откликом завершена.',Skipped:'Вакансия пропущена при обработке.'} as Record<string,string>)[state]??'';}
+  applicationHistoryText(event:Row){
+    if(event['action']==='StateChanged')return String(event['details']).split('->').map(x=>this.display('state',x.trim())).join(' → ');
+    if(event['action']==='RequiredApplicationTermsAccepted'){
+      try{const details=JSON.parse(event['details']);return 'Отмечены обязательные условия формы на '+this.sourceHost(details.url)+': '+details.label;}catch{return 'Отмечены обязательные условия формы.';}
+    }
+    return event['action']==='BrowserApplicationBlocked'?'Подготовка остановлена: '+event['details']:event['details'];
+  }
   async editLetter(row:Row){this.draftApplication={...row};this.draftLetter=row['coverLetter'];setTimeout(()=>{const editor=document.getElementById('application-letter-editor');editor?.scrollIntoView({block:'start'});editor?.querySelector('textarea')?.focus();});}
+  readonly letterCopyStatus = signal<{ id: string; text: string } | null>(null);
+
+  async copyLetter(id: string, letter: string) {
+    let copied = false;
+    this.letterCopyStatus.set(null);
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(letter);
+        copied = true;
+      } catch { /* Try the selection-based copy if browser permission was denied. */ }
+    }
+    if (!copied) {
+      // The LAN web client can be served over HTTP, where the Clipboard API is unavailable.
+      const focused = document.activeElement;
+      const selection = document.createElement('textarea');
+      selection.value = letter;
+      selection.readOnly = true;
+      selection.style.cssText = 'position:fixed;inset:0 auto auto 0;opacity:0;pointer-events:none';
+      document.body.append(selection);
+      try {
+        selection.focus({ preventScroll: true });
+        selection.select();
+        copied = document.execCommand('copy');
+      } catch { /* Leave the original letter available for manual selection. */ }
+      finally {
+        selection.remove();
+        if (focused instanceof HTMLElement) focused.focus({ preventScroll: true });
+      }
+    }
+    this.letterCopyStatus.set({ id, text: copied ? 'Письмо скопировано' : 'Не удалось скопировать. Выделите текст и скопируйте вручную.' });
+  }
   async saveLetter(){if(!this.draftApplication)return;await this.action(async()=>{await this.api('applications/'+this.draftApplication!['id']+'/draft','PUT',{letter:this.draftLetter,revision:this.draftApplication!['revision']});this.draftApplication=null;this.message.set('Черновик сохранён.');});}
   browserDraft:Row|null=null;
+  async openHumanAction(id:string,token:string,browserId:string){
+    const path='applications/'+id+'/browser-draft/';
+    const opened=await this.action(async()=>{await this.api(path+'show','POST',{token});});
+    if(opened)await this.showRemoteBrowser(browserId,'','Сохранённая форма отклика',0,{path,token});
+  }
+  async continueHumanAction(id:string,token:string){
+    this.closeRemoteBrowser();
+    await this.action(async()=>{
+      const result=await this.api('applications/'+id+'/browser-draft/continue','POST',{token});
+      this.message.set(result.message);
+    });
+    await this.loadApplication(id);
+  }
   externalReview:Row|null=null;
   externalReviewApplication:Row|null=null;
   async reviewExternalDraft(row:Row){
@@ -227,15 +305,23 @@ export class App implements OnInit, OnDestroy {
   browserPreview:Row|null=null;
   browserContactName='';
   browserFormIndex:number|null=null;
+  browserFilledCount:number|null=null;
   async openBrowserDraft(row:Row){
-    this.browserDraft=row;
+    this.browserDraft=null;
     this.browserPreview=null;
     this.browserFormIndex=null;
-    await this.command('applications/'+row['id']+'/browser-draft/open');
+    this.browserFilledCount=null;
+    await this.action(async()=>{
+      await this.api('applications/'+row['id']+'/browser-draft/open','POST',{});
+      if(this.section()!=='applications'||this.recordId()!==row['id'])return;
+      this.browserDraft=row;
+      afterNextRender(()=>document.getElementById('browser-draft-title')?.focus(),{injector:this.injector});
+    });
   }
   async inspectBrowserDraft(){
     if(!this.browserDraft)return;
     const draft=this.browserDraft;
+    this.browserFilledCount=null;
     this.browserPreview=null;
     this.browserFormIndex=null;
     await this.action(async()=>{
@@ -254,7 +340,7 @@ export class App implements OnInit, OnDestroy {
     this.browserPreview=null;
     await this.action(async()=>{
       const result=await this.api('applications/'+id+'/browser-draft/fill','POST',{token,formIndex,contactName:this.browserContactName});
-      this.message.set('Заполнено полей: '+result.filled+'. Проверьте форму в браузере.');
+      if(this.browserDraft?.['id']===id)this.browserFilledCount=result.filled;
     });
   }
   browserFieldLabels:Record<string,string>={name:'Имя',email:'Email',letter:'Сопроводительное письмо',resume:'Резюме (приложите вручную)'};
@@ -292,10 +378,12 @@ export class App implements OnInit, OnDestroy {
   remoteBrowserId='';remoteTabs:Row[]=[];remoteTab=0;remoteUrl='';remoteText='';remoteScreen='';remoteBusy=false;remoteHidden=true;remoteImageLoading=false;remoteUpdating=false;remoteError='';
   private remoteGeneration=0;
   private remoteTimer:ReturnType<typeof setInterval>|null=null;
-  async showRemoteBrowser(id:string,url='',platformName='',tab=0){
+  pinnedHandoff:{path:string,token:string}|null=null;
+  async showRemoteBrowser(id:string,url='',platformName='',tab=0,handoff:{path:string,token:string}|null=null){
     this.closeRemoteBrowser();
     await this.action(async()=>{
-      await this.api('browser-profiles/'+id+'/open','POST',{});
+      this.pinnedHandoff=handoff;
+      if(!handoff)await this.api('browser-profiles/'+id+'/open','POST',{});
       this.remoteBrowserId=id;this.remoteTab=tab;
       this.remotePlatformName=platformName;this.remoteUrl=url;
       this.changeDetector.markForCheck();
@@ -313,7 +401,9 @@ export class App implements OnInit, OnDestroy {
     try{
       const results=await Promise.allSettled([
         (async()=>{
-          const response=await fetch('/api/browser-profiles/'+id+'/screen?tab='+tab+'&t='+Date.now(),{signal:AbortSignal.timeout(12000)});
+          const pinned=this.pinnedHandoff;
+          const path=pinned?pinned.path+'handoff-screen?token='+pinned.token:'browser-profiles/'+id+'/screen?tab='+tab;
+          const response=await fetch('/api/'+path+'&t='+Date.now(),{signal:AbortSignal.timeout(12000)});
           if(!response.ok)throw new Error('Не удалось получить экран браузера (HTTP '+response.status+').');
           const frame=await response.blob();
           if(!frame.type.startsWith('image/'))throw new Error('Сервер вернул неверный формат изображения.');
@@ -322,6 +412,7 @@ export class App implements OnInit, OnDestroy {
           this.remoteImageLoading=false;this.changeDetector.markForCheck();
         })(),
         (async()=>{
+          if(this.pinnedHandoff)return;
           const result=await this.api('browser-profiles/'+id+'/tabs','GET',undefined,AbortSignal.timeout(12000));
           if(!current())return;
           this.remoteTabs=result.tabs;
@@ -345,7 +436,9 @@ export class App implements OnInit, OnDestroy {
     const work=this.remoteQueue.then(async()=>{
       if(this.remoteBrowserId!==id||this.remoteGeneration!==generation)return;
       this.remoteBusy=true;this.error.set('');this.changeDetector.markForCheck();
-      try{await this.api('browser-profiles/'+id+'/control','POST',{action,value,tab,x,y},AbortSignal.timeout(35000));}
+      const pinned=this.pinnedHandoff;
+      const path=pinned?pinned.path+'handoff-control?token='+pinned.token:'browser-profiles/'+id+'/control';
+      try{await this.api(path,'POST',{action,value,tab,x,y},AbortSignal.timeout(35000));}
       catch(e){if(this.remoteGeneration===generation)this.error.set((e as Error).name==='TimeoutError'?'Браузер не ответил за 35 секунд. Проверьте экран и повторите действие.':(e as Error).message);}
       finally{if(this.remoteGeneration===generation){this.remoteBusy=false;this.changeDetector.markForCheck();void this.updateRemoteBrowser();}}
     });
@@ -362,7 +455,7 @@ export class App implements OnInit, OnDestroy {
   readonly sections = workspaceSections;
   navigationLinks=['dashboard','vacancies','applications','notifications'].map(key => this.sections.find(item => item.key === key)!);
   navigationGroups=[
-    {key:'candidate',title:'Профиль и резюме',keys:['profiles','resumes','generated-resumes','dossier-proposals']},
+    {key:'candidate',title:'Профиль и резюме',keys:['profiles','profile-answers','resumes','generated-resumes','dossier-proposals']},
     {key:'search',title:'Поиск вакансий',keys:['workflows','platforms','accounts','browser-profiles','evaluations']},
     {key:'responses',title:'Отклики и ответы',keys:['feedback','interactions']},
     {key:'settings',title:'Службы и подключения',keys:['services','tasks','agents','providers','mcp','integrations']},
@@ -381,8 +474,46 @@ export class App implements OnInit, OnDestroy {
   recordId=signal('');
   prepareTarget:Row|null=null;preparationWorkflowId='';preparationProfileId='';preparationOutsideAgeLimit=false;
   recordLink(section:string,id:string){return '#'+section+'?record='+encodeURIComponent(id);}
-  private readonly vacanciesById = computed(() => new Map((this.data()['vacancies'] ?? []).map(row => [row['id'], row])));
-  preparationVacancy(row:Row){return this.section()==='vacancies'?row:this.vacanciesById().get(row['vacancyId']);}
+  readonly routeAction=signal('');
+  readonly notificationActions=computed(()=>{
+    const data=this.data();
+    const index=(key:string)=>new Map((data[key]??[]).map(row=>[row['id'],row]));
+    const feedback=index('feedback'), applications=index('applications'), runs=index('runs'), workflowRuns=index('workflow-runs');
+    const actions=new Map<string,{label:string;href:string}>();
+    for(const notice of data['notifications']??[]){
+      if(!['Review','Error','Attention','Approval','HumanAction'].includes(notice['kind']))continue;
+      const id=notice['relatedId'];
+      const link=(section:string,record:string,label:string,action:string)=>
+        actions.set(notice['id'],{label,href:this.recordLink(section,record)+'&action='+action});
+      const message=feedback.get(id);
+      if(message){
+        if(message['needsAction'])link('feedback',id,'Разобрать сообщение','message');
+        continue;
+      }
+      const app=applications.get(notice['applicationId']);
+      if(app && (!notice['workflowRunId'] || id===app['id'])){
+        const state=notice['applicationState']??app['state'];
+        const appLink=(label:string,action:string)=>link('applications',app['id'],label,action);
+        if(state==='AwaitingHumanAction')appLink('Перейти к действию в форме','handoff');
+        else if(state==='SubmissionUnknown')appLink('Проверить результат отправки','verify');
+        else if(app['externalDraft'] && ['ReadyForReview','Blocked'].includes(state))appLink('Проверить внешнюю форму','external');
+        else if(state==='ReadyForReview')appLink('Проверить письмо и резюме','materials');
+        else if(state==='Blocked')appLink('Разобрать причину остановки','issue');
+        if(actions.has(notice['id']) || id===app['id'])continue;
+      }
+      if(workflowRuns.has(notice['workflowRunId']))link('workflow-runs',notice['workflowRunId'],'Разобрать результат запуска','details');
+      else if(runs.has(id))link('runs',id,'Посмотреть причину остановки задания','details');
+    }
+    return actions;
+  });
+  readonly vacanciesById = computed(() => new Map((this.data()['vacancies'] ?? []).map(row => [row['id'], row])));
+  preparationVacancy(row:Row){
+    const vacancy=this.section()==='vacancies'?row:this.vacanciesById().get(row['vacancyId']);
+    if(!vacancy?.['routedVacancyId']) return vacancy;
+    const application=this.profileApplications().get(vacancy['id']);
+    return application?.['externalDraft'] && ['ReadyForReview','Blocked'].includes(application['state'])
+      ? this.vacanciesById().get(vacancy['routedVacancyId'])??vacancy : vacancy;
+  }
   canPrepare(row:Row):boolean{
     const vacancy=this.preparationVacancy(row);if(!vacancy||vacancy['isArchived']||vacancy['availability']==='Closed')return false;
     const owner=row['candidateProfileId']||this.profileId;
@@ -415,8 +546,38 @@ export class App implements OnInit, OnDestroy {
   readonly runSummaryColumns = ['workflowDefinitionId', 'status', 'checked', 'prepared', 'submitted', 'createdAt'];
   readonly listColumns = computed(() => this.section() === 'workflow-runs' ? this.runSummaryColumns : this.current().columns ?? []);
   readonly runDetailColumns = computed(() => (this.current().columns ?? []).filter(key => !this.runSummaryColumns.includes(key)));
-  columnLabel(key:string){return this.section()==='notifications'&&key==='title'?'Уведомление':this.section()==='notifications'&&key==='message'?'Описание':({skipped:'Пропущено',errors:'Технические ошибки',attentionDetails:'Уточнения',error:'Причины и диагностика'} as Record<string,string>)[key]??this.labels[key]??key;}
-  notificationKindLabel(kind:string){return ({Information:'Результат',Review:'Нужна проверка',Approval:'Нужно одобрение',Error:'Техническая ошибка',Attention:'Требует внимания'} as Record<string,string>)[kind]??kind;}
+  columnLabel(key:string){return this.section()==='notifications'&&key==='title'?'Уведомление':this.section()==='notifications'&&key==='message'?'Описание':({question:'Вопрос',answer:'Подтверждённый ответ',skipped:'Пропущено',errors:'Технические ошибки',attentionDetails:'Уточнения',error:'Причины и диагностика'} as Record<string,string>)[key]??this.labels[key]??key;}
+  notificationKindLabel(kind:string){return ({HumanAction:'Требуется ваше действие',Information:'Результат',Review:'Нужна проверка',Approval:'Нужно одобрение',Error:'Техническая ошибка',Attention:'Требует внимания'} as Record<string,string>)[kind]??kind;}
+  readonly decisionStates = ['AwaitingHumanAction','SubmissionUnknown','Blocked','ReadyForReview'];
+  readonly selectedQueue = signal<'all' | 'action' | 'replies'>('all');
+  readonly responseLabels:Record<string,string> = {
+    Invitation:'Приглашение', Rejection:'Отказ', Offer:'Предложение о работе', Hired:'Выход на работу',
+    Viewed:'Отклик просмотрен', Pending:'Ожидается ответ'
+  };
+  private belongsToQueue(row:Row, queue:'all'|'action'|'replies'):boolean {
+    if(queue==='action') return this.decisionStates.includes(row['state']);
+    if(queue==='replies') return row['state']==='EmployerResponded' || ['Invitation','Rejection','Offer','Hired'].includes(row['responseStatus']);
+    return true;
+  }
+  readonly applicationQueues = computed(() => {
+    const rows = (this.data()['applications'] ?? []).filter(r => !this.profileId || r['candidateProfileId'] === this.profileId);
+    const queues = [{key:'all', label:'Все'}, {key:'action', label:'Нужно действие'}, {key:'replies', label:'Есть ответ'}] as const;
+    return queues.map(queue => ({...queue, count:rows.filter(row => this.belongsToQueue(row,queue.key)).length}));
+  });
+  selectQueue(key:'all'|'action'|'replies') {
+    this.selectedQueue.set(key);
+    this.applicationStatusFilter.set([]);
+  }
+  readonly nextAction:Record<string,string>={
+    AwaitingHumanAction:'Продолжить заполнение', SubmissionUnknown:'Проверить отправку', ReadyForReview:'Проверить материалы',
+    Blocked:'Разобрать причину', EmployerResponded:'Посмотреть ответ', ReadyToSubmit:'Проверить готовность'
+  };
+  theme = document.documentElement.dataset['theme'] ?? 'system';
+  setTheme(value:string){
+    this.theme=value;
+    document.documentElement.dataset['theme']=value;
+    try { localStorage.setItem('jobflow.theme',value); } catch { /* Theme still applies in this tab. */ }
+  }
   readonly applicationStatusFilter=signal<readonly string[]>([]);
   readonly applicationSort=signal('newest');
   hasApplicationFilter():boolean{return this.section()==='applications'&&this.applicationStatusFilter().length>0;}
@@ -431,24 +592,66 @@ export class App implements OnInit, OnDestroy {
     if (selected.length===1) return this.display('state',selected[0]);
     return 'Выбрано: '+selected.length;
   }
+  readonly selectedTasks=signal<ReadonlySet<string>>(new Set());
+  readonly removableTasks=computed(()=>this.section()==='tasks'?this.rows().filter(row=>!row['leaseUntil']):[]);
+  readonly selectedVisibleTasks=computed(()=>this.removableTasks().filter(row=>this.selectedTasks().has(row['id'])));
+  selectTask(id:string,checked:boolean){
+    this.selectedTasks.update(current=>{
+      const next=new Set(current);
+      if(checked)next.add(id);else next.delete(id);
+      return next;
+    });
+  }
+  selectVisibleTasks(checked:boolean){
+    this.selectedTasks.set(new Set(checked?this.removableTasks().map(row=>row['id']):[]));
+  }
+  async removeTasks(rows:Row[]){
+    if(this.saving()||!rows.length)return;
+    const what=rows.length===1?'«'+rows[0]['name']+'»':'выбранные задания ('+rows.length+')';
+    if(!confirm('Удалить '+what+' из планировщика? Будущие и ожидающие запуски будут отменены. История, вакансии и настройки workflow сохранятся.'))return;
+    await this.action(async()=>{
+      await this.api('tasks/remove','POST',rows.map(row=>row['id']));
+      this.selectedTasks.set(new Set());
+      if(rows.some(row=>row['id']===this.draft['id']))this.editing.set(false);
+      this.message.set('Удалено из планировщика: '+rows.length+'.');
+    });
+  }
   vacancyStatusFilter=signal('all');
-  vacancyEvaluationFilter=signal('all');
-  hasVacancyFilters():boolean{return this.section()==='vacancies'&&(this.vacancyStatusFilter()!=='all'||this.vacancyEvaluationFilter()!=='all');}
+  readonly vacancyEvaluationFilter=signal<readonly string[]>([]);
+  readonly vacancyEvaluationFilterLabel=computed(()=>{
+    const selected=this.vacancyEvaluationFilter();
+    if(!selected.length) return 'Все оценки';
+    if(selected.length===1) return this.vacancyEvaluationLabels[selected[0]];
+    return 'Оценки: '+selected.length;
+  });
+  toggleVacancyEvaluation(value:string, checked:boolean){
+    this.vacancyEvaluationFilter.update(current=>checked ? [...current,value] : current.filter(item=>item!==value));
+  }
+  hasVacancyFilters():boolean{return this.section()==='vacancies'&&(this.vacancyStatusFilter()!=='all'||this.vacancyEvaluationFilter().length>0);}
   rows=computed<Row[]>(()=>{
     const section=this.section();
     const record=this.recordId();
-    const query=this.query().toLowerCase();
+    const query=this.query().trim().toLowerCase();
     const rows=(this.data()[section]??[]).filter(row=>{
+      if (section==='tasks' && row['removedAt']) return false;
       if (record && ![row['id'],row['versionId']].includes(record)) return false;
       if (section==='resumes' && row['origin']==='AgentGenerated') return false;
-      if (section==='vacancies' && ((!record && !!row['isArchived']!==this.vacancyArchive()) || !this.matchesVacancyFilters(row))) return false;
+      if (section==='vacancies' && !record && !!row['isArchived']!==this.vacancyArchive()) return false;
       const owner=this.ownerProfile(row);
-      return (!this.profileId || !owner || owner===this.profileId) && (!query || JSON.stringify(row).toLowerCase().includes(query));
+      if(this.profileId && owner && owner!==this.profileId)return false;
+      if(!query)return true;
+      if(section==='applications'){
+        const vacancy=this.vacanciesById().get(row['vacancyId']);
+        return [vacancy?.['title'],vacancy?.['employer'],this.display('state',row['state']),this.responseLabels[row['responseStatus']]??row['responseStatus'],this.display('candidateProfileId',owner)]
+          .some(value=>String(value??'').toLowerCase().includes(query));
+      }
+      return JSON.stringify(row).toLowerCase().includes(query);
     });
     if (section==='applications' && !record) {
       const statuses=this.applicationStatusFilter();
       const sort=this.applicationSort();
-      return rows.filter(row=>!statuses.length||statuses.includes(row['state'])).sort((a,b)=>{
+      const queue=this.selectedQueue();
+      return rows.filter(row=>this.belongsToQueue(row,queue)&&(!statuses.length||statuses.includes(row['state']))).sort((a,b)=>{
         if (sort!=='newest') {
           const order=this.display('state',a['state']).localeCompare(this.display('state',b['state']),'ru');
           if (order) return sort==='status-asc'?order:-order;
@@ -457,10 +660,22 @@ export class App implements OnInit, OnDestroy {
       });
     }
     if (section==='evaluations') return rows.map(row=>this.readEvaluation(row));
-    if (section==='vacancies') return rows.map((row):Row=>{
-      const evaluation=this.latestEvaluation(row);
-      return {...row,evaluationDecision:evaluation?this.readEvaluation(evaluation)['evaluationDecision']:'Не оценена',applicationStatus:this.vacancyApplicationStatus(row)};
-    });
+    if (section==='vacancies') {
+      const groups=new Map<string,Row>();
+      for (const row of rows) {
+        const key=row['groupId']||row['id'];
+        const existing=groups.get(key);
+        if (!existing || (!this.profileApplications().has(existing['id']) && this.profileApplications().has(row['id'])))
+          groups.set(key,row);
+      }
+      return [...groups.values()].map(row=>{
+        const evaluation=this.latestEvaluation(row);
+        const assessment=evaluation?this.readEvaluation(evaluation):null;
+        return {...row,evaluationDecision:assessment?.['evaluationDecision']??'Unevaluated', evaluationRationale:assessment?.['evaluationRationale'],
+          candidateQuestions:assessment?.['candidateQuestions']??[],applicationId:this.profileApplications().get(row['id'])?.['id'],
+          applicationStatus:this.vacancyApplicationStatus(row)};
+      }).filter(row=>this.matchesVacancyFilters(row));
+    }
     return rows;
   });
   private readonly profileApplications = computed(() => new Map(
@@ -481,22 +696,26 @@ export class App implements OnInit, OnDestroy {
     return this.profileApplications().get(row['id'])?.['state'] ?? 'no-application';
   }
   matchesVacancyFilters(row:Row):boolean{
-    const status=this.vacancyStatusFilter(),evaluation=this.latestEvaluation(row);
-    return (status==='all'||this.vacancyApplicationStatus(row)===status)&&
-      (this.vacancyEvaluationFilter()==='all'||(evaluation?this.readEvaluation(evaluation)['evaluationDecision']:'Unevaluated')===this.vacancyEvaluationFilter());
+    const status=this.vacancyStatusFilter(), selected=this.vacancyEvaluationFilter();
+    if(status!=='all' && status!==row['applicationStatus']) return false;
+    if(!selected.length || selected.includes(row['evaluationDecision'])) return true;
+    return selected.includes('candidate-questions') && row['evaluationDecision']==='NeedsReview' &&
+      !!row['candidateQuestions']?.length && !row['isArchived'] && row['availability']!=='Closed' &&
+      ['no-application','Blocked','ReadyForReview','Drafting','Evaluating','Discovered'].includes(row['applicationStatus']);
   }
   latestEvaluation(row:Row):Row|undefined{
     return this.profileEvaluations().get(row['id']);
   }
   showEvaluation(row:Row){const assessment=this.latestEvaluation(row);if(assessment)location.hash=this.recordLink('evaluations',assessment['id']);}
-  readonly adapterLabels:Record<string,string>={browser:'Браузерный агент', 'search-only':'Импорт / браузерный workflow (старый режим)', 'test-form':'Тестовая форма JobFlow', headhunter:'Поиск через API HeadHunter', greenhouse:'Поиск через API Greenhouse'};
+  readonly adapterLabels:Record<string,string>={aggregator:'Агрегатор — отклик только у источника',browser:'Браузерный агент', 'search-only':'Импорт / браузерный workflow (старый режим)', 'test-form':'Тестовая форма JobFlow', headhunter:'Поиск через API HeadHunter', greenhouse:'Поиск через API Greenhouse'};
   readonly browserModeLabels:Record<string,string>={inherit:'Общий режим службы',headed:'Видимый Chromium',headless:'Headless (без окна)','new-headless':'Новый headless Chromium'};
   readonly vacancySourceLabels:Record<string,string>={search:'Новый поиск',saved:'Сохранённые необработанные','search-and-saved':'Новый поиск + сохранённые'};
-  readonly applicationStatusLabels:Record<string,string>={all:'Все статусы',pending:'Все необработанные','no-application':'Обработка не начата',Discovered:'Найдена',Evaluating:'Оценивается',Rejected:'Отклонена',Drafting:'Подготовка',ReadyForReview:'Ожидает проверки',ReadyToSubmit:'Готова к отправке',Submitting:'Отправляется',SubmissionUnknown:'Результат отправки неизвестен',Submitted:'Отправлена',Blocked:'Требует внимания',EmployerResponded:'Есть ответ',Closed:'Закрыта',Skipped:'Пропущена'};
+  readonly applicationStatusLabels:Record<string,string>={AwaitingHumanAction:'Ожидает действия в браузере',all:'Все статусы',pending:'Все необработанные','no-application':'Обработка не начата',Discovered:'Найдена',Evaluating:'Оценивается',Rejected:'Отклонена',Drafting:'Подготовка',ReadyForReview:'Ожидает проверки',ReadyToSubmit:'Готова к отправке',Submitting:'Отправляется',SubmissionUnknown:'Результат отправки неизвестен',Submitted:'Отправлена',Blocked:'Требует внимания',EmployerResponded:'Есть ответ',Closed:'Закрыта',Skipped:'Пропущена'};
   readonly evaluationResultLabels:Record<string,string>={all:'Все результаты',Unevaluated:'Без оценки',Proceed:'Подходит',NeedsReview:'Нужна проверка',Reject:'Не подходит'};
-  readonly applicationStatusOptions=['Discovered','Evaluating','Drafting','ReadyForReview','ReadyToSubmit','Submitting','Submitted','SubmissionUnknown','Blocked','Rejected','EmployerResponded','Closed','Skipped'];
+  readonly applicationStatusOptions=['AwaitingHumanAction','Discovered','Evaluating','Drafting','ReadyForReview','ReadyToSubmit','Submitting','Submitted','SubmissionUnknown','Blocked','Rejected','EmployerResponded','Closed','Skipped'];
   readonly vacancyStatusOptions=['all','no-application',...this.applicationStatusOptions];
-  readonly vacancyEvaluationOptions=['all','Unevaluated','Proceed','NeedsReview','Reject'];
+  readonly vacancyEvaluationLabels:Record<string,string>={'candidate-questions':'Нужен мой ответ',...this.evaluationResultLabels};
+  readonly vacancyEvaluationOptions=['candidate-questions','Unevaluated','Proceed','NeedsReview','Reject'];
   fieldOptionLabel(field:Field,option:string):string{
     const labels:Record<string,string>=field.key==='responseLanguage'?{ru:'Русский',en:'English',pl:'Polski',be:'Беларуская',uk:'Українська',de:'Deutsch',es:'Español',fr:'Français'}:field.key==='adapter'?this.adapterLabels:field.key==='browserMode'?this.browserModeLabels:field.key==='vacancySource'?this.vacancySourceLabels:field.key==='applicationStatusFilter'?this.applicationStatusLabels:field.key==='evaluationResultFilter'?this.evaluationResultLabels:{};
     return labels[option]??(option||'По умолчанию');
@@ -544,8 +763,14 @@ export class App implements OnInit, OnDestroy {
   }
   readonly gmailEndpoint='https://gmail.googleapis.com/gmail/v1/users/me/messages';
   readonly mailInstructions='Проверяй письма об откликах, отказах, приглашениях и вопросах работодателей. Сопоставляй их с сохранёнными откликами только по подтверждённым данным. Неуверенные совпадения оставляй для проверки. Не отправляй письма и не выдумывай факты.';
+  workflowRules():Row|null{
+    try{const rules=JSON.parse(this.draft['rulesJson']);return rules&&typeof rules==='object'&&!Array.isArray(rules)?rules:null;}catch{return null;}
+  }
+  setRequiredApplicationTerms(enabled:boolean){
+    const rules=this.workflowRules();if(rules)this.draft['rulesJson']=JSON.stringify({...rules,acceptRequiredApplicationTerms:enabled},null,2);
+  }
   fieldChanged(field:Field){
-    if(this.section()==='workflows'&&field.key==='applicationStatusFilter'&&this.draft['applicationStatusFilter']!=='ReadyToSubmit')
+    if(this.section()==='workflows'&&((field.key==='autoSubmit'&&!this.draft['autoSubmit'])||(field.key==='executionMode'&&this.draft['executionMode']!=='browser')))
       this.draft['submitExternalApplications']=false;
     if(this.section()==='workflows'&&field.key==='applicationStatusFilter'&&this.draft['applicationStatusFilter']==='ReadyToSubmit'){
       this.draft['executionMode']='browser';
@@ -566,7 +791,7 @@ export class App implements OnInit, OnDestroy {
     }
   }
   formFields(){return (this.current().fields??[])
-    .filter(field=>field.key!=='submitExternalApplications'||this.draft['applicationStatusFilter']==='ReadyToSubmit')
+    .filter(field=>field.key!=='submitExternalApplications'||(this.draft['executionMode']==='browser'&&this.draft['autoSubmit']))
     .filter(field=>this.section()!=='agents'||!this.draft['useTaskModelPresets']||!['model','reasoning'].includes(field.key))
     .filter(field=>this.section()!=='integrations'||this.draft['kind']!=='gmail'||!['jobPlatformId','endpoint','mappingJson','conflictPolicy'].includes(field.key))
     .filter(field=>(field.key!=='mailAgentId'||['gmail','hh-chats','feedback-json'].includes(this.draft['kind']))&&
@@ -575,7 +800,7 @@ export class App implements OnInit, OnDestroy {
     .filter(field=>this.section()!=='workflows'||!['resumeMode','resumeAgentId'].includes(field.key)||this.draft['executionMode']==='browser')
     .filter(field=>this.section()!=='workflows'||field.key!=='vacancySource'||this.draft['executionMode']==='browser')
     .filter(field=>this.section()!=='workflows'||field.key!=='maxVacanciesPerPlatform'||this.draft['vacancySource']!=='saved'||this.draft['executionMode']!=='browser')
-    .map(field=>this.section()==='tasks'&&field.key==='timeoutSeconds'?{...field,max:this.draft['kind']==='Workflow'?21600:900}:this.section()==='workflows'&&field.key==='resumeAgentId'?{...field,required:this.draft['resumeMode']!=='fixed'}:this.section()==='workflows'&&this.draft['executionMode']==='browser'&&field.key==='evaluationAgentId'?{...field,label:'AI-оценка подходящих вакансий',required:true}:field);}
+    .map(field=>this.section()==='workflows'&&field.key==='resumeAgentId'?{...field,required:this.draft['resumeMode']!=='fixed'}:this.section()==='workflows'&&this.draft['executionMode']==='browser'&&field.key==='evaluationAgentId'?{...field,label:'AI-оценка подходящих вакансий',required:true}:field);}
   fieldOptions(field:Field){
     if(field.key==='reasoning'&&this.selectedModel()){
       const supported=this.selectedModel()!.supportedReasoningEfforts;
@@ -583,7 +808,7 @@ export class App implements OnInit, OnDestroy {
     }
     return (field.options??[]).filter(x=>x!=='Workflow'||!!this.draft['id']);
   }
-  labels:Record<string,string>={evaluationDecision:'Решение',evaluationRationale:'Причина',evaluationConfidence:'Уверенность',responseStatus:'Ответ работодателя',responseStatusAt:'Обновлено источником',category:'Категория',analyzed:'Разобрано',jobPlatformIds:'Площадки',isPrimary:'Основное',jobPlatformId:'Площадка',browserProfileId:'Браузерный профиль',externalResumeId:'ID резюме',workflowDefinitionId:'Workflow',stage:'Этап',discovered:'Найдено',checked:'Проверено',prepared:'Подготовлено',rejected:'Отклонено',transport:'Транспорт',hasSecrets:'Секреты',lastStatus:'Последняя проверка',importConfirmed:'Импорт подтверждён',integrationId:'Интеграция',rowCount:'Строк',added:'Добавлено',duplicates:'Дубликаты',conflicts:'Конфликты',sourceState:'Статус источника',sourceKey:'ID источника',subject:'Тема',receivedAt:'Получено',needsAction:'Требует внимания',jobApplicationId:'Отклик',outcome:'Результат',evidence:'Подтверждение',name:'Название',email:'Email',skills:'Навыки',geography:'География',version:'Версия',originalName:'Файл',createdAt:'Создано',
+  labels:Record<string,string>={scheduleSummary:'Расписание',evaluationDecision:'Решение',evaluationRationale:'Причина',evaluationConfidence:'Уверенность',responseStatus:'Ответ работодателя',responseStatusAt:'Обновлено источником',category:'Категория',analyzed:'Разобрано',jobPlatformIds:'Площадки',isPrimary:'Основное',jobPlatformId:'Площадка',browserProfileId:'Браузерный профиль',externalResumeId:'ID резюме',workflowDefinitionId:'Workflow',stage:'Этап',discovered:'Найдено',checked:'Проверено',prepared:'Подготовлено',rejected:'Отклонено',transport:'Транспорт',hasSecrets:'Секреты',lastStatus:'Последняя проверка',importConfirmed:'Импорт подтверждён',integrationId:'Интеграция',rowCount:'Строк',added:'Добавлено',duplicates:'Дубликаты',conflicts:'Конфликты',sourceState:'Статус источника',sourceKey:'ID источника',subject:'Тема',receivedAt:'Получено',needsAction:'Требует внимания',jobApplicationId:'Отклик',outcome:'Результат',evidence:'Подтверждение',name:'Название',email:'Email',skills:'Навыки',geography:'География',version:'Версия',originalName:'Файл',createdAt:'Создано',
     url:'URL',adapter:'Способ работы',browserMode:'Режим браузера',title:'Должность',employer:'Работодатель',externalId:'Внешний ID',vacancyId:'Вакансия',candidateProfileId:'Профиль',state:'Состояние',
     revision:'Ревизия',taskType:'Этап',enabled:'Включён',kind:'Тип',model:'Модель',busy:'Открыт',intervalMinutes:'Интервал, мин',nextRunAt:'Следующий запуск',
     role:'Служба',heartbeatAt:'Последний сигнал',processId:'Процесс',readAt:'Прочитано',confirmedAt:'Подтверждено',sourceResumeVersionId:'Исходный PDF',agentExecutionId:'Вызов агента',resumeVersionId:'Версия PDF',details:'Подробности',
@@ -629,8 +854,10 @@ export class App implements OnInit, OnDestroy {
     this.pollRequest = request;
     const section = this.section();
     const keys = ['services', 'notifications'];
+    if (section === 'notifications') keys.push('feedback','applications','runs','workflow-runs');
     if (section === 'applications' || section === 'dashboard') keys.push('applications');
     if (section === 'workflow-runs' || section === 'dashboard') keys.push('workflow-runs');
+    if (['workflow-runs','workflows','dashboard'].includes(section)) keys.push('workflow-progress');
     try {
       const snapshot = await readCollections(keys, request.signal);
       if (request.signal.aborted || this.saving() || this.section() !== section) return;
@@ -643,12 +870,13 @@ export class App implements OnInit, OnDestroy {
   }
 
   openApplicationQueue(state: string) {
+    this.selectedQueue.set('all');
     this.applicationStatusFilter.set(state ? [state] : []);
     this.navigate('applications');
   }
-  @HostListener('window:hashchange') onHashChange(){this.applyHashRoute();if(this.recordId()||this.journals.has(this.section()))void this.refresh();if(!this.recordId()){this.applicationRequest?.abort();this.applicationDetail.set(null);this.applicationStatusEditing=false;this.applicationNextState='';}}
-  private applyHashRoute(){const [key,params='']=location.hash.slice(1).split('?');if(!this.sections.some(x=>x.key===key)){this.navigate('dashboard',false);return;}const id=new URLSearchParams(params).get('record')??'';if(key!==this.section())this.navigate(key,false);this.recordId.set(id);this.revealNavigation(key);if(id){this.query.set('');this.vacancyStatusFilter.set('all');this.vacancyEvaluationFilter.set('all');}}
-  navigate(key:string,updateHash=true){this.applicationRequest?.abort();this.applicationDetail.set(null);this.applicationStatusEditing=false;this.applicationNextState='';this.recordId.set('');this.prepareTarget=null;this.googleConnection=null;this.revealNavigation(key);this.mobileNavigationOpen=false;this.addingPlatform=false;this.section.set(key);if(updateHash)location.hash=key;this.query.set('');this.editing.set(false);this.result.set('');this.activeAgent=null;this.draftApplication=null;this.browserDraft=null;this.browserPreview=null;this.externalReview=null;this.externalReviewApplication=null;this.feedbackEvent=null;this.importIntegration=null;this.sheetIntegration=null;this.sheetPreview=null;this.secretConnection=null;this.secretJson='{}';this.error.set('');this.message.set('');}
+  @HostListener('window:hashchange') onHashChange(){this.applyHashRoute();if(this.recordId()||this.journals.has(this.section())||this.section()==='notifications')void this.refresh();if(!this.recordId()){this.applicationRequest?.abort();this.applicationDetail.set(null);this.applicationStatusEditing=false;this.applicationNextState='';}}
+  private applyHashRoute(){const [key,params='']=location.hash.slice(1).split('?');if(!this.sections.some(x=>x.key===key)){this.navigate('dashboard',false);return;}const route=new URLSearchParams(params);const id=route.get('record')??'';this.routeAction.set(id?(route.get('action')??''):'');if(key!==this.section())this.navigate(key,false);this.recordId.set(id);this.revealNavigation(key);if(id){this.query.set('');this.vacancyStatusFilter.set('all');this.vacancyEvaluationFilter.set([]);}}
+  navigate(key:string,updateHash=true){this.selectedTasks.set(new Set());this.applicationRequest?.abort();this.applicationDetail.set(null);this.applicationStatusEditing=false;this.applicationNextState='';this.recordId.set('');this.prepareTarget=null;this.googleConnection=null;this.revealNavigation(key);this.mobileNavigationOpen=false;this.addingPlatform=false;this.section.set(key);if(updateHash)location.hash=key;this.query.set('');this.editing.set(false);this.result.set('');this.activeAgent=null;this.draftApplication=null;this.browserDraft=null;this.browserPreview=null;this.externalReview=null;this.externalReviewApplication=null;this.feedbackEvent=null;this.importIntegration=null;this.sheetIntegration=null;this.sheetPreview=null;this.secretConnection=null;this.secretJson='{}';this.error.set('');this.message.set('');}
   readonly api = requestApi;
 
   async refresh() {
@@ -658,9 +886,10 @@ export class App implements OnInit, OnDestroy {
     const request = new AbortController();
     this.refreshRequest = request;
     this.loading.set(true);
-    const sections = this.sections.filter(section => section.columns && (!this.journals.has(section.key) || section.key === this.section()));
+    const sections = this.sections.filter(section => section.columns && (!this.journals.has(section.key) || section.key === this.section() || (section.key==='runs' && this.section()==='notifications')));
     try {
       const keys = sections.map(section => section.key);
+      if (['workflow-runs','workflows','dashboard'].includes(this.section())) keys.push('workflow-progress');
       const snapshot = await readCollections(keys, request.signal);
       if (request.signal.aborted) return;
       this.applyCollections(keys, snapshot);
@@ -739,6 +968,8 @@ export class App implements OnInit, OnDestroy {
         this.message.set(value?.alreadyQueued?'Следующий прогон уже в очереди.':'Прогон поставлен в очередь и начнётся, когда освободится workflow.');
       else if(isRun&&path.startsWith('tasks/'))
         this.message.set('Задание поставлено в очередь. Проверьте «Запуски заданий»; Worker должен быть запущен.');
+        else if(path.startsWith('integrations/')&&path.endsWith('/pull')&&value?.queued)
+          this.message.set('Проверка в очереди. Если идёт поиск, она начнётся после его завершения.');
       else this.message.set('Действие выполнено.');
     });
   }
@@ -753,6 +984,11 @@ export class App implements OnInit, OnDestroy {
     if(this.saving()||!confirm('Удалить вакансию «'+row['title']+'» из поиска для всех профилей? Она будет перемещена в архив; оценки, отклики и PDF сохранятся.'))return;
     await this.action(async()=>{await this.api('vacancies/'+row['id'],'DELETE');this.message.set('Вакансия удалена из поиска. Восстановить её можно в архиве.');});
   }
+  async removeProfileAnswer(row:Row){
+    if(!confirm('Удалить этот ответ из банка профиля?')) return;
+    await this.action(async()=>{await this.api('profile-answers/'+row['id']+'?profileId='+row['candidateProfileId']+'&revision='+row['revision'],'DELETE');this.message.set('Ответ удалён.');});
+  }
+  sourceHost(url:string){try{return new URL(url).hostname;}catch{return url;}}
   async restoreVacancy(row:Row){await this.action(async()=>{await this.api('vacancies/'+row['id']+'/restore','POST',{});this.message.set('Вакансия восстановлена в поиске.');});}
   async execute(){if(this.activeAgent)await this.command('agents/'+this.activeAgent['id']+'/execute',{input:this.agentInput});}
   vacancyUrl(row:Row){
@@ -760,7 +996,7 @@ export class App implements OnInit, OnDestroy {
     return typeof url==='string'&&['https://','http://'].some(prefix=>url.toLowerCase().startsWith(prefix))?url:null;
   }
   transitions(row:Row){const allowed:Record<string,string[]>={Discovered:['Evaluating'],Evaluating:['Rejected','Drafting','Blocked','Closed','Skipped'],Drafting:['ReadyForReview','Blocked','Closed','Skipped'],
-    ReadyForReview:['Drafting','ReadyToSubmit','Rejected'],ReadyToSubmit:['ReadyForReview','Blocked'],Blocked:['Evaluating','Drafting','Closed'],Skipped:['Evaluating'],Submitted:['Closed'],EmployerResponded:['Closed'],SubmissionUnknown:['Closed']};return allowed[row['state']]??[];}
+    AwaitingHumanAction:['ReadyForReview','Closed'],ReadyForReview:['Drafting','ReadyToSubmit','Rejected'],ReadyToSubmit:['ReadyForReview','Blocked'],Blocked:['Evaluating','Drafting','Closed'],Skipped:['Evaluating'],Submitted:['Closed'],EmployerResponded:['Closed'],SubmissionUnknown:['Closed']};return allowed[row['state']]??[];}
   display(key:string,value:any):string{if(key==='state')return this.applicationStatusLabels[value]??String(value??'—');if(key==='status')return runStatusLabels[value]??String(value??'—');if(key==='adapter')return this.adapterLabels[value]??String(value??'—');if(key==='evaluationDecision')return this.evaluationResultLabels[value]??(value||'Решение не указано');if(key==='evaluationConfidence')return ({Low:'Низкая',Medium:'Средняя',High:'Высокая'} as Record<string,string>)[value]??(value||'Не указана');if(['sourceResumeVersionId','resumeVersionId'].includes(key)){const source=(this.data()['resumes']??[]).find(x=>x['versionId']===value);if(source)return source['originalName']+' · v'+source['version'];}const map:Record<string,string>={candidateProfileId:'profiles',vacancyId:'vacancies',scheduledTaskId:'tasks',agentProfileId:'agents',integrationId:'integrations',workflowDefinitionId:'workflows',jobPlatformId:'platforms',browserProfileId:'browser-profiles',jobApplicationId:'applications'};
     if(map[key]){const row=(this.data()[map[key]]??[]).find(x=>x['id']===value);if(row)return row['name']??row['title']??(row['vacancyId']?this.display('vacancyId',row['vacancyId']):value);}
     if(key==='role')return value==='search'?'Поиск':'Мониторинг';if(typeof value==='boolean')return value?'Да':'Нет';if(key.endsWith('At')&&value)return workspaceTime(String(value));return String(value??'—');}

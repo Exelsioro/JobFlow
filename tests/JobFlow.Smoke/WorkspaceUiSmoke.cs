@@ -82,7 +82,41 @@ internal static class WorkspaceUiSmoke
         await page.Locator(".application-list-table tbody tr").WaitForAsync();
         if (await page.EvaluateAsync<bool>("document.documentElement.scrollWidth > innerWidth"))
             throw new InvalidOperationException("Application list overflows the mobile viewport.");
+
+        // An actual reply still belongs in the queue after closure. A view alone is not a reply.
+        records["applications"] = new[] {
+            new { id = "closed", candidateProfileId = "a", vacancyId = "v", state = "Closed", responseStatus = "Invitation" },
+            new { id = "viewed", candidateProfileId = "a", vacancyId = "v", state = "Submitted", responseStatus = "Viewed" }
+        };
+        var theme = page.GetByLabel("Тема оформления");
+        await theme.SelectOptionAsync("dark");
+        await page.ReloadAsync();
+        var replies = page.GetByRole(AriaRole.Button, new() { NameRegex = new("Есть ответ.*1") });
+        await replies.ClickAsync();
+        await page.Locator(".job-queue tbody tr").GetByText("Приглашение").WaitForAsync();
+        if (await page.Locator(".job-queue tbody tr").CountAsync() != 1 || await theme.InputValueAsync() != "dark")
+            throw new InvalidOperationException("Reply queue or persisted theme is incorrect.");
+        await page.GotoAsync("http://workspace.test/#vacancies");
+        await page.Locator(".vacancy-entry summary").PressAsync("Enter");
+        await page.Locator(".vacancy-entry[open]").GetByRole(AriaRole.Heading, new() { Name = "О вакансии" }).WaitForAsync();
+
+        var paused = new { id = "paused", state = "AwaitingHumanAction", candidateProfileId = "a", vacancyId = "v" };
+        records["applications"] = new object[] { paused, new { id = "done", state = "Submitted", candidateProfileId = "a", vacancyId = "v" } };
+        records["applications/paused"] = new { application = paused, vacancy = new { title = "Тестовая вакансия" },
+            humanAction = new { token = "test", reason = "Нужна проверка" }, allowedTransitions = Array.Empty<string>(), history = Array.Empty<object>() };
+        records["applications/paused/browser-draft/handoff"] = new { live = true };
+        records["notifications"] = new[] {
+            new { id = "n1", relatedId = "paused", applicationId = "paused", candidateProfileId = "a", title = "Нужна помощь", kind = "HumanAction" },
+            new { id = "n2", relatedId = "done", applicationId = "done", candidateProfileId = "a", title = "Старое одобрение", kind = "Approval" },
+            new { id = "n3", relatedId = "paused", applicationId = "paused", candidateProfileId = "a", title = "Для сведения", kind = "Information" }
+        };
+        await page.GotoAsync("http://workspace.test/#notifications");
+        var action = page.Locator(".notification-action");
+        await action.WaitForAsync(); // Strict locator: only the actionable notification gets a link.
+        await action.ClickAsync();
+        await page.WaitForFunctionAsync("document.activeElement?.id === 'human-action-title'");
+        await page.GetByRole(AriaRole.Button, new() { Name = "Открыть вкладку" }).WaitForAsync();
         if (errors.Count > 0) throw new InvalidOperationException(string.Join("\n", errors));
-        Console.WriteLine("PASS: partial API outage and retry, profile-scoped dashboard and drill-down, mobile list; no external requests or writes.");
+        Console.WriteLine("PASS: API outage and retry, profile drill-down, mobile queue, replies, keyboard disclosure and theme persistence; no external requests or writes.");
     }
 }

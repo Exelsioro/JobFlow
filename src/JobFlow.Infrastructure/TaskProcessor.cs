@@ -7,9 +7,15 @@ public class TaskProcessor(JobFlowDb db, IAgentExecutor? agents = null, string r
     public async Task<bool> RunOneAsync(CancellationToken cancellationToken)
     {
         var now=DateTime.UtcNow;
-        var ready = db.Tasks.Where(x =>
+        var ready = db.Tasks.Where(x => x.RemovedAt == null &&
             ((x.RunRequested || x.Enabled) && x.NextRunAt <= now || x.LeaseUntil < now) &&
             (x.LeaseUntil == null || x.LeaseUntil < now) &&
+            // Rechecked by the atomic claim below, even if both workers selected candidates at once.
+            !(x.Kind == "Integration" &&
+                (db.Tasks.Any(other => (other.Kind == "Workflow" || other.Kind == "PrepareApplication") && other.LeaseUntil >= now) ||
+                 db.Set<WorkflowDefinition>().Any(workflow => workflow.LeaseUntil >= now))) &&
+            !((x.Kind == "Workflow" || x.Kind == "PrepareApplication") &&
+                db.Tasks.Any(other => other.Kind == "Integration" && other.LeaseUntil >= now)) &&
             (x.WorkflowDefinitionId == null ||
                 (!db.Tasks.Any(other => other.WorkflowDefinitionId == x.WorkflowDefinitionId && other.Id != x.Id && other.LeaseUntil >= now) &&
                  !db.Set<WorkflowDefinition>().Any(workflow => workflow.Id == x.WorkflowDefinitionId && workflow.LeaseUntil >= now))));
@@ -34,24 +40,28 @@ public class TaskProcessor(JobFlowDb db, IAgentExecutor? agents = null, string r
         var monitor=MonitorAsync();
         try
         {
-            run.Message=candidate.Kind switch
+            JobFlow.Domain.WorkflowRun? outcome = null;
+            if (candidate.Kind is "Workflow" or "PrepareApplication")
+            {
+                var prepare = candidate.Kind == "PrepareApplication";
+                var recovery = !prepare && (candidate.LeaseUntil < now || candidate.FailureCount > 0 ||
+                    await db.Runs.AsNoTracking().Where(r => r.ScheduledTaskId == candidate.Id && r.Id != run.Id)
+                        .OrderByDescending(r => r.CreatedAt).Select(r => r.Status == "Failed")
+                        .FirstOrDefaultAsync(timeout.Token));
+                outcome = await RunWorkflow(candidate.WorkflowDefinitionId ?? throw new InvalidOperationException("Workflow missing."), timeout.Token,
+                    prepare ? candidate.VacancyId : null, prepare, prepare && candidate.PrepareOutsideAgeLimit, recovery);
+                run.Message = $"Найдено {outcome.Discovered}, проверено {outcome.Checked}, подготовлено {outcome.Prepared}, отправлено {outcome.Submitted}, пропущено {outcome.Skipped}, требуют уточнения {outcome.NeedsAttention}, технических ошибок {outcome.Errors}.";
+            }
+            else run.Message=candidate.Kind switch
             {
                 "HealthCheck"=>await db.Database.CanConnectAsync(timeout.Token)?"Database reachable.":throw new InvalidOperationException("Database unavailable."),
                 "BrowserDryRun"=>await RunBrowser(timeout.Token),
-                "Workflow"=>await RunWorkflow(candidate.WorkflowDefinitionId??throw new InvalidOperationException("Workflow missing."),timeout.Token),
-                "PrepareApplication"=>await RunWorkflow(candidate.WorkflowDefinitionId??throw new InvalidOperationException("Workflow missing."),timeout.Token,candidate.VacancyId,true,candidate.PrepareOutsideAgeLimit),
                 "Integration"=>await PullIntegration(candidate.IntegrationId??throw new InvalidOperationException("Integration missing."),timeout.Token),
                 _=>throw new InvalidOperationException("Task kind unsupported.")
             };
-            timeout.Token.ThrowIfCancellationRequested();run.Status="Succeeded";
-            if (candidate.Kind is "Workflow" or "PrepareApplication")
-            {
-                var workflowResult = await db.Set<JobFlow.Domain.WorkflowRun>().AsNoTracking()
-                    .Where(x => x.WorkflowDefinitionId == candidate.WorkflowDefinitionId && x.CreatedAt >= run.CreatedAt)
-                    .OrderByDescending(x => x.CreatedAt).FirstOrDefaultAsync(timeout.Token);
-                if (workflowResult?.Status == "NeedsAttention") run.Status = "NeedsAttention";
-                workflowTechnicalErrors=workflowResult?.Errors??0;
-            }
+            timeout.Token.ThrowIfCancellationRequested();
+            run.Status = outcome?.Status == "NeedsAttention" ? "NeedsAttention" : "Succeeded";
+            workflowTechnicalErrors = outcome?.Errors ?? 0;
         }
         catch(Exception ex)
         {
@@ -97,13 +107,12 @@ public class TaskProcessor(JobFlowDb db, IAgentExecutor? agents = null, string r
         if(!result.Confirmed)throw new InvalidOperationException("Browser confirmation missing.");
         return result.Evidence;
     }
-    private async Task<string> RunWorkflow(Guid id, CancellationToken ct, Guid? vacancyId = null, bool preparationOnly = false, bool outsideAgeLimit = false)
+    private async Task<JobFlow.Domain.WorkflowRun> RunWorkflow(Guid id, CancellationToken ct, Guid? vacancyId, bool preparationOnly, bool outsideAgeLimit, bool recoverInterrupted)
     {
         var mode = await db.Set<JobFlow.Domain.WorkflowDefinition>().Where(x => x.Id == id).Select(x => x.ExecutionMode).SingleAsync(ct);
         var executor = agents ?? new AgentExecutor(db, new CodexCliProvider());
-        var run = mode == "browser" && role == "all" ? await BrowserWorkflowClient.RunAsync(id, ct, vacancyId, preparationOnly, outsideAgeLimit) :
-            await new JobSearchWorkflow(db, executor, browser, monitorWithinSearch: role == "all").RunAsync(id, ct, vacancyId, preparationOnly, outsideAgeLimit);
-        return $"Найдено {run.Discovered}, проверено {run.Checked}, подготовлено {run.Prepared}, отправлено {run.Submitted}, пропущено {run.Skipped}, требуют уточнения {run.NeedsAttention}, технических ошибок {run.Errors}.";
+        return mode == "browser" && role == "all" ? await BrowserWorkflowClient.RunAsync(id, ct, vacancyId, preparationOnly, outsideAgeLimit, recoverInterrupted) :
+            await new JobSearchWorkflow(db, executor, browser, monitorWithinSearch: role == "all").RunAsync(id, ct, vacancyId, preparationOnly, outsideAgeLimit, recoverInterrupted);
     }
     private async Task<string> PullIntegration(Guid id,CancellationToken ct)
     {

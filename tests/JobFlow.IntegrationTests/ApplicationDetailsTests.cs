@@ -15,6 +15,94 @@ namespace JobFlow.IntegrationTests;
 public class ApplicationDetailsTests
 {
     [Fact]
+    public async Task WorkflowProgressKeepsFailedSearchAndTargetedPreparationSeparate()
+    {
+        await using var f = await Fixture.CreateAsync();
+        var vacancy = await f.Db.Vacancies.SingleAsync();
+        var workflow = new WorkflowDefinition { Name = "Synthetic workflow", CandidateProfileId = f.Application.CandidateProfileId,
+            JobPlatformId = vacancy.JobPlatformId, ResumeVersionId = f.Source.Id };
+        var search = new WorkflowRun { WorkflowDefinitionId = workflow.Id, CandidateProfileId = workflow.CandidateProfileId,
+            Status = "Failed", FinishedAt = DateTime.UtcNow };
+        var preparation = new WorkflowRun { WorkflowDefinitionId = workflow.Id, CandidateProfileId = workflow.CandidateProfileId,
+            PreparationOnly = true, TargetVacancyId = vacancy.Id, Status = "Running", Stage = "CoverLetter" };
+        var task = new ScheduledTask { WorkflowDefinitionId = workflow.Id, CandidateProfileId = workflow.CandidateProfileId,
+            Kind = "PrepareApplication", VacancyId = vacancy.Id, Name = vacancy.Title, LeaseUntil = DateTime.UtcNow.AddMinutes(5) };
+        f.Db.AddRange(workflow, search, preparation, task);
+        for (var n = 0; n < 2; n++)
+            f.Db.Audit.Add(new AuditEvent { EntityId = search.Id, Action = "WorkflowVacancyDiscovered",
+                Details = JsonSerializer.Serialize(new { details = new { vacancyId = vacancy.Id } }) });
+        await f.Db.SaveChangesAsync();
+
+        async Task<JsonElement> Snapshot() => (await f.Client.GetFromJsonAsync<JsonElement>("/api/workflow-progress")).EnumerateArray().Single();
+        var live = await Snapshot();
+        Assert.Equal(search.Id, live.GetProperty("searchRunId").GetGuid());
+        Assert.Equal("Failed", live.GetProperty("searchStatus").GetString());
+        Assert.Equal("CoverLetter", live.GetProperty("runningStage").GetString());
+        Assert.True(live.GetProperty("queueActive").GetBoolean());
+        Assert.Equal(1, live.GetProperty("found").GetInt32());
+        Assert.Equal(1, live.GetProperty("remaining").GetInt32());
+
+        f.Application.State = ApplicationState.ReadyForReview;
+        preparation.Status = "Succeeded";
+        task.LeaseUntil = null;
+        await f.Db.SaveChangesAsync();
+        var completed = await Snapshot();
+        Assert.Equal("Failed", completed.GetProperty("searchStatus").GetString());
+        Assert.False(completed.GetProperty("queueActive").GetBoolean());
+        Assert.Equal(1, completed.GetProperty("prepared").GetInt32());
+        Assert.Equal(0, completed.GetProperty("remaining").GetInt32());
+    }
+
+    [Fact]
+    public async Task NotificationFeedPagesByInsertionAndDoesNotConsumeTheInbox()
+    {
+        await using var f = await Fixture.CreateAsync();
+        var first = new Notification { Kind = "HumanAction", RelatedId = f.Application.Id, CandidateProfileId = f.Application.CandidateProfileId };
+        f.Db.Add(first);
+        await f.Db.SaveChangesAsync();
+        f.Db.Add(new Notification { Kind = "HumanAction", CreatedAt = first.CreatedAt.AddDays(-1), CandidateProfileId = first.CandidateProfileId });
+        f.Db.Add(new Notification { Kind = "Other" });
+        await f.Db.SaveChangesAsync();
+        var path = "/api/notifications/feed?limit=1&kind=HumanAction&candidateProfileId=" + first.CandidateProfileId;
+        var start = await f.Client.GetFromJsonAsync<JsonElement>(path);
+        Assert.True(start.GetProperty("hasMore").GetBoolean());
+        Assert.Equal(f.Application.Id, start.GetProperty("events")[0].GetProperty("applicationId").GetGuid());
+        var cursor = start.GetProperty("nextCursor").GetInt64();
+        Assert.Null((await f.Db.Set<Notification>().AsNoTracking().SingleAsync(x => x.Id == first.Id)).ReadAt);
+        using var read = await f.Client.PostAsync("/api/notifications/" + first.Id + "/read", null);
+        read.EnsureSuccessStatusCode();
+        Assert.Equal(start.GetRawText(), (await f.Client.GetFromJsonAsync<JsonElement>(path)).GetRawText());
+        var next = await f.Client.GetFromJsonAsync<JsonElement>(path + "&after=" + cursor);
+        Assert.False(next.GetProperty("hasMore").GetBoolean());
+        Assert.True(next.GetProperty("nextCursor").GetInt64() > cursor);
+        Assert.Single(next.GetProperty("events").EnumerateArray());
+        Assert.Equal(3, (await f.Client.GetFromJsonAsync<JsonElement>("/api/notifications/feed")).GetProperty("events").GetArrayLength());
+    }
+
+    [Fact]
+    public async Task NotificationFeedIdentifiesFinishedWorkAndEmployerReplies()
+    {
+        await using var f = await Fixture.CreateAsync();
+        var profile = f.Application.CandidateProfileId;
+        var task = new ScheduledTask { CandidateProfileId = profile, Kind = "Workflow" };
+        var run = new TaskRun { ScheduledTaskId = task.Id, Status = "NeedsAttention", FinishedAt = DateTime.UtcNow };
+        var source = new Integration { CandidateProfileId = profile, Kind = "gmail" };
+        var rejection = new FeedbackEvent { CandidateProfileId = profile, IntegrationId = source.Id, Category = "Rejection", Analyzed = true };
+        var invitation = new FeedbackEvent { CandidateProfileId = profile, IntegrationId = source.Id, SourceEventId = "invitation", Category = "Invitation", Analyzed = true };
+        f.Db.AddRange(task, run, source, rejection, invitation,
+            new Notification { CandidateProfileId = profile, RelatedId = run.Id, Title = "Workflow" },
+            new Notification { CandidateProfileId = profile, RelatedId = rejection.Id, Title = "Reply" },
+            new Notification { CandidateProfileId = profile, RelatedId = invitation.Id, Title = "Reply" });
+        await f.Db.SaveChangesAsync();
+
+        var feed = await f.Client.GetFromJsonAsync<JsonElement>("/api/notifications/feed");
+        var types = feed.GetProperty("events").EnumerateArray().ToDictionary(x => x.GetProperty("eventType").GetString()!);
+        Assert.Equal("NeedsAttention", types["WorkflowFinished"].GetProperty("runStatus").GetString());
+        Assert.Equal(rejection.Id, types["Rejection"].GetProperty("feedbackId").GetGuid());
+        Assert.Equal(invitation.Id, types["Invitation"].GetProperty("feedbackId").GetGuid());
+    }
+
+    [Fact]
     public async Task ClosureRepairOnlyReopensStatusForAnUnverifiedClosure()
     {
         await using var f = await Fixture.CreateAsync();

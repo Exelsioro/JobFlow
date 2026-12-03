@@ -23,6 +23,14 @@ public class CandidateProfile : Entity
     public string ExcludedEmployers { get; set; } = "";
     public string Rules { get; set; } = "";
 }
+public class ProfileAnswer : Entity
+{
+    public Guid CandidateProfileId { get; set; }
+    public string Question { get; set; } = "";
+    public string Answer { get; set; } = "";
+    public string QuestionKey { get; set; } = "";
+    public int Revision { get; set; }
+}
 public class Resume : Entity
 {
     public Guid CandidateProfileId { get; set; }
@@ -62,6 +70,9 @@ public class PlatformAccount : Entity
 }
 public class Vacancy : Entity
 {
+    [System.ComponentModel.DataAnnotations.Schema.NotMapped] public Guid GroupId { get; set; }
+    [System.ComponentModel.DataAnnotations.Schema.NotMapped] public string[] SourceUrls { get; set; } = [];
+    [System.ComponentModel.DataAnnotations.Schema.NotMapped] public Guid? RoutedVacancyId { get; set; }
     public bool IsArchived { get; set; }
     public string Availability { get; set; } = "Unknown";
     public DateTime? VerifiedAt { get; set; }
@@ -80,7 +91,7 @@ public class VacancyEvaluation : Entity
     public Guid VacancyId { get; set; }
     public string ResultJson { get; set; } = "{}";
 }
-public enum ApplicationState { Discovered, Evaluating, Rejected, Drafting, ReadyForReview, ReadyToSubmit, Submitting, SubmissionUnknown, Submitted, Blocked, EmployerResponded, Closed, Skipped }
+public enum ApplicationState { Discovered, Evaluating, Rejected, Drafting, ReadyForReview, ReadyToSubmit, Submitting, SubmissionUnknown, Submitted, Blocked, EmployerResponded, Closed, Skipped, AwaitingHumanAction }
 public class JobApplication : Entity
 {
     public string ResponseStatus { get; set; } = "";
@@ -161,6 +172,7 @@ public class ToolConnection : Entity
 public class BrowserProfile : Entity { public string Name { get; set; } = ""; }
 public class ScheduledTask : Entity
 {
+    public DateTime? RemovedAt { get; set; }
     public bool PrepareOutsideAgeLimit { get; set; }
     public Guid? VacancyId { get; set; }
     public string ScheduleKind { get; set; } = "interval";

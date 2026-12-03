@@ -6,7 +6,8 @@ public interface IJobSearchWorkflow
     Task SaveDraftAsync(Guid applicationId, string letter, int revision, CancellationToken cancellationToken);
 }
 public record SearchRules(string[]? RequiredSkills = null, string[]? Locations = null, string[]? WorkModes = null,
-    double? MinimumSalary = null, string? Currency = null, int? MaxAgeDays = null, string[]? Levels = null);
+    double? MinimumSalary = null, string? Currency = null, int? MaxAgeDays = null, string[]? Levels = null,
+    bool AcceptRequiredApplicationTerms = false);
 public static class RuleEvaluator
 {
     public static EvaluationResult Evaluate(CandidateProfile p, Vacancy v, SearchRules rules, DateTime now)

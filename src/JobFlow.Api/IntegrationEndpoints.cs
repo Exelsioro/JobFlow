@@ -71,7 +71,29 @@ public static class IntegrationEndpoints
             await secrets.SaveAsync(id,input,ct);return Results.Ok(new{saved=true});
         });
         app.MapPost("/api/integrations/{id:guid}/preview",async(Guid id,CsvInput input,JournalService service,CancellationToken ct)=>Results.Ok(await service.PreviewAsync(id,input.Csv,ct)));
-        app.MapPost("/api/integrations/{id:guid}/pull",async(Guid id,RemoteIntegrationService service,CancellationToken ct)=>Results.Ok(await service.PullAsync(id,ct)));
+        app.MapPost("/api/integrations/{id:guid}/pull",async(Guid id,JobFlowDb db,RemoteIntegrationService service,CancellationToken ct)=>
+        {
+            var source = await db.Set<Integration>().AsNoTracking().SingleAsync(x => x.Id == id, ct);
+            if (source.Kind is not ("browser-inbox" or "gmail" or "hh-chats" or "hh-status" or "status-json" or "feedback-json"))
+                return Results.Ok(await service.PullAsync(id, ct));
+            if (!source.Enabled) throw new ArgumentException("Источник выключен.");
+            // Manual and scheduled inbox checks must use the same worker arbitration.
+            await using var tx = await db.Database.BeginTransactionAsync(ct);
+            var task = await db.Tasks.Where(x => x.Kind == "Integration" && x.IntegrationId == id && x.RemovedAt == null)
+                .OrderByDescending(x => x.Enabled).ThenBy(x => x.Id).FirstOrDefaultAsync(ct);
+            if (task == null)
+            {
+                task = new ScheduledTask { Name = "Мониторинг: " + source.Name, Kind = "Integration",
+                    IntegrationId = id, CandidateProfileId = source.CandidateProfileId, Enabled = false };
+                db.Tasks.Add(task);
+            }
+            task.RunRequested = true;
+            task.NextRunAt = DateTime.UtcNow;
+            task.FailureCount = 0;
+            await db.SaveChangesAsync(ct);
+            await tx.CommitAsync(ct);
+            return Results.Accepted(value: new { queued = true, taskId = task.Id, message = "Проверка поставлена в очередь мониторинга." });
+        });
         app.MapGet("/api/imports",async(JobFlowDb db)=>await db.Set<JournalImport>().AsNoTracking().OrderByDescending(x=>x.CreatedAt).ToListAsync());
         app.MapPost("/api/imports/{id:guid}/confirm",async(Guid id,JournalService service,CancellationToken ct)=>Results.Ok(await service.ConfirmAsync(id,ct)));
         app.MapGet("/api/imported-applications",async(JobFlowDb db)=>await db.Set<HistoricalApplication>().AsNoTracking().ToListAsync());
@@ -98,7 +120,7 @@ public static class IntegrationEndpoints
     private static async Task Validate(Integration input,JobFlowDb db,CancellationToken ct)
     {
         if(string.IsNullOrWhiteSpace(input.Name))throw new ArgumentException("Integration name is required.");
-        if(input.Kind is not ("csv" or "google-sheets" or "gmail" or "feedback-json" or "hh-status" or "hh-chats" or "status-json"))throw new ArgumentException("Unsupported integration kind.");
+        if(input.Kind is not ("csv" or "google-sheets" or "gmail" or "feedback-json" or "hh-status" or "hh-chats" or "status-json" or "browser-inbox"))throw new ArgumentException("Unsupported integration kind.");
         if(input.ConflictPolicy is not ("keep-local" or "update-vacancies"))throw new ArgumentException("Unknown conflict policy.");
         if(!await db.Profiles.AnyAsync(x=>x.Id==input.CandidateProfileId,ct))throw new ArgumentException("Profile not found.");
         if(input.Kind is "csv" or "google-sheets")
@@ -106,7 +128,7 @@ public static class IntegrationEndpoints
             if(!await db.Platforms.AnyAsync(x=>x.Id==input.JobPlatformId,ct))throw new ArgumentException("Choose a platform for the journal.");
             _=JsonSerializer.Deserialize<Dictionary<string,string>>(input.MappingJson)??throw new ArgumentException("Mapping must be an object.");
         }
-        if (input.Kind is "hh-status" or "status-json" or "hh-chats")
+        if (input.Kind is "hh-status" or "status-json" or "hh-chats" or "browser-inbox")
         {
             var platform = await db.Platforms.SingleOrDefaultAsync(x => x.Id == input.JobPlatformId, ct);
             if (platform == null || (input.Kind == "hh-status" && platform.Adapter != "headhunter"))

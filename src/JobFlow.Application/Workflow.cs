@@ -11,7 +11,8 @@ public static class Workflow
         (ApplicationState.Drafting, ApplicationState.ReadyForReview or ApplicationState.Blocked or ApplicationState.Closed or ApplicationState.Skipped) => true,
         (ApplicationState.Skipped, ApplicationState.Evaluating) => true,
         (ApplicationState.ReadyForReview, ApplicationState.Drafting or ApplicationState.ReadyToSubmit or ApplicationState.Rejected) => true,
-        (ApplicationState.ReadyToSubmit, ApplicationState.ReadyForReview or ApplicationState.Submitting or ApplicationState.Blocked) => true,
+        (ApplicationState.ReadyToSubmit, ApplicationState.ReadyForReview or ApplicationState.Submitting or ApplicationState.Blocked or ApplicationState.AwaitingHumanAction) => true,
+        (ApplicationState.AwaitingHumanAction, ApplicationState.ReadyForReview or ApplicationState.Closed or ApplicationState.Submitting) => true,
         (ApplicationState.Submitting, ApplicationState.Submitted or ApplicationState.SubmissionUnknown or ApplicationState.Blocked) => true,
         (ApplicationState.SubmissionUnknown, ApplicationState.Submitted or ApplicationState.Closed) => true,
         (ApplicationState.Submitted, ApplicationState.EmployerResponded or ApplicationState.Closed) => true,
@@ -30,12 +31,15 @@ public static class Workflow
 public record ModelRequest(string Prompt, string Schema, string Model, string Reasoning, int TimeoutSeconds)
 {
     public byte[]? ImagePng { get; init; }
+    public Action<ModelTokenUsage>? OnUsage { get; init; }
 }
+public sealed record ModelTokenUsage(long InputTokens, long CachedInputTokens, long OutputTokens);
 public record ModelResponse(string Json);
 public interface IModelProvider { Task<ModelResponse> GenerateAsync(ModelRequest request, CancellationToken cancellationToken); }
 public record AgentExecutionRequest(Guid AgentProfileId, string Input, string Instructions = "", string? OutputSchema = null)
 {
     public byte[]? ImagePng { get; init; }
+    public string? DraftReasoningOverride { get; init; }
 }
 public record AgentExecutionResult(Guid ExecutionId, string Status, string Output);
 public interface IAgentExecutor { Task<AgentExecutionResult> ExecuteAsync(AgentExecutionRequest request, CancellationToken cancellationToken); }

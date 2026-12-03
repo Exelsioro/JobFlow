@@ -8,6 +8,18 @@ namespace JobFlow.IntegrationTests;
 
 public class CoverLetterServiceTests
 {
+    [Fact]
+    public async Task RussianNameIsLocalizedBeforeVerificationWithoutChangingTheEvidence()
+    {
+        await using var f = await Fixture.CreateAsync("russian-name");
+        var letter = await f.GenerateAsync();
+        Assert.EndsWith("Иван Петров", letter);
+        Assert.DoesNotContain("Ivan Petrov", letter);
+        Assert.Equal(2, f.Agent.Calls);
+        Assert.Equal("Dear hiring team,\n\nI am interested in this position.\n\nIvan Petrov",
+            CoverLetterName.Localize("Dear hiring team,\n\nI am interested in this position.\n\nIvan Petrov", "Ivan Petrov", "Иван Петров"));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -50,7 +62,15 @@ public class CoverLetterServiceTests
             await f.Db.Database.MigrateAsync();
             var user = new User(); f.profile = new() { UserId = user.Id, Name = "Synthetic", Dossier = "Built a C# application. English level is not confirmed." };
             var provider = new ModelProvider(); var agent = new AgentProfile { CandidateProfileId = f.profile.Id, ModelProviderId = provider.Id, TaskType = "CoverLetter" };
-            f.Db.AddRange(user, f.profile, provider, agent); await f.Db.SaveChangesAsync();
+            f.Db.AddRange(user, f.profile, provider, agent);
+            if (mode == "russian-name")
+            {
+                f.profile.Name = "Ivan Petrov";
+                var name = new ProfileAnswer { CandidateProfileId = f.profile.Id };
+                ProfileAnswers.SetFact(name, CoverLetterName.RussianNameQuestion, "Иван Петров");
+                f.Db.Add(name);
+            }
+            await f.Db.SaveChangesAsync();
             f.writer = agent.Id; f.Agent = new(f.Db, agent.Id, mode); return f;
         }
         public Task<string> GenerateAsync() => new CoverLetterService(Db, Agent).PrepareAsync(writer, profile, new() { Title = "C# role" },
@@ -67,6 +87,12 @@ public class CoverLetterServiceTests
             string output;
             if (request.OutputSchema == AgentTemplates.LetterVerificationSchema)
             {
+                if (mode == "russian-name")
+                {
+                    using var input = JsonDocument.Parse(request.Input);
+                    Assert.EndsWith("Иван Петров", input.RootElement.GetProperty("letter").GetString());
+                    Assert.Equal("Ivan Petrov", input.RootElement.GetProperty("citations")[0].GetProperty("quote").GetString());
+                }
                 var supported = mode != "unsupported" && (mode != "correct" || Calls >= 4);
                 output = JsonSerializer.Serialize(new { supported, issues = supported ? Array.Empty<string>() : new[] { "English B2 is not confirmed" },
                     unsupportedClaims = supported ? Array.Empty<string>() : new[] { "I speak English at B2" } });
@@ -74,6 +100,25 @@ public class CoverLetterServiceTests
             else
             {
                 using var input = JsonDocument.Parse(request.Input);
+                if (mode == "russian-name")
+                {
+                    Assert.Equal("Иван Петров", input.RootElement.GetProperty("russianCoverLetterName").GetString());
+                    var nameFact = input.RootElement.GetProperty("factCatalog").EnumerateArray()
+                        .Single(x => x.GetProperty("sourceField").GetString() == "Name");
+                    output = JsonSerializer.Serialize(new
+                    {
+                        letter = "Здравствуйте! Меня заинтересовала вакансия разработчика.\n\nС уважением,\nIvan Petrov",
+                        citations = new[] { new { factId = nameFact.GetProperty("id").GetString(), quote = "Ivan Petrov" } }
+                    });
+                    return new(execution.Id, "Succeeded", output);
+                }
+                if (mode == "correct" && Calls == 3)
+                {
+                    var previous = input.RootElement.GetProperty("previousDraft");
+                    Assert.Contains("I speak English at B2.", previous.GetProperty("letter").GetString());
+                    Assert.Single(previous.GetProperty("citations").EnumerateArray());
+                    Assert.NotEmpty(input.RootElement.GetProperty("correctionIssues").EnumerateArray());
+                }
                 var fact = input.RootElement.GetProperty("factCatalog").EnumerateArray().Single(x => x.GetProperty("sourceField").GetString() == "Dossier");
                 output = JsonSerializer.Serialize(new { letter = mode == "unsupported" || mode == "correct" && Calls == 1 ?
                     "I built a C# application. I speak English at B2." : "I built a C# application.",

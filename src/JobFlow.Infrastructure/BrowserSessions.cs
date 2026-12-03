@@ -107,6 +107,25 @@ public sealed class BrowserSessions(bool headless = false) : IAsyncDisposable
 
     public bool HasDraft(Guid applicationId) => drafts.TryGetValue(applicationId, out var page) && !page.IsClosed;
 
+    internal HumanActionTab? FindHumanTab(Guid id, Guid token) =>
+        retainedDrafts.GetValueOrDefault(id) is HumanActionTab tab && tab.Token == token && !tab.Page.IsClosed ? tab : null;
+    public bool HasHumanTab(Guid id, Guid token) => FindHumanTab(id, token) != null;
+
+    internal IEnumerable<(Guid Id, HumanActionTab Tab)> HumanTabs(Guid profileId)
+    {
+        if (!contexts.TryGetValue(profileId, out var session)) yield break;
+        foreach (var (id, protection) in retainedDrafts)
+            if (protection is HumanActionTab tab && ReferenceEquals(tab.Page.Context, session.Context))
+                yield return (id, tab);
+    }
+
+    internal async Task FinishHumanTabAsync(Guid id, HumanActionTab tab)
+    {
+        if (!retainedDrafts.TryRemove(new KeyValuePair<Guid, IAsyncDisposable>(id, tab))) return;
+        await tab.DisposeAsync();
+        if (!tab.Page.IsClosed) await tab.Page.CloseAsync();
+    }
+
     public async Task RetainDraftAsync(Guid applicationId, IPage page, IAsyncDisposable protection)
     {
         if (retainedDrafts.TryRemove(applicationId, out var previous)) await previous.DisposeAsync();

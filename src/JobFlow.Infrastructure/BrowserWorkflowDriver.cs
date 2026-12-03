@@ -19,7 +19,19 @@ public sealed partial class BrowserWorkflowDriver(BrowserSessions sessions, IAge
     private Guid? workflowToken;
     public async Task<IAsyncDisposable> BeginRunAsync(WorkflowDefinition workflow, CancellationToken ct)
     {
-        var lease = await sessions.BeginWorkflowAsync(workflow.BrowserProfileId!.Value, ct);
+        var profile = workflow.BrowserProfileId!.Value;
+        var lease = await sessions.BeginWorkflowAsync(profile, ct);
+        try
+        {
+            // A card may have been closed or returned to review through the API process.
+            foreach (var (id, tab) in sessions.HumanTabs(profile))
+            {
+                var row = await db.Applications.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, ct);
+                if (row == null || (await HumanActionCheckpoint.CurrentAsync(db, row, ct))?.Token != tab.Token)
+                    await sessions.FinishHumanTabAsync(id, tab);
+            }
+        }
+        catch { await lease.DisposeAsync(); throw; }
         workflowToken = lease.Token;
         return new RunLease(lease, () => workflowToken = null);
     }
@@ -32,6 +44,7 @@ public sealed partial class BrowserWorkflowDriver(BrowserSessions sessions, IAge
 
     public async Task<IReadOnlyList<Vacancy>> DiscoverAsync(WorkflowDefinition workflow, JobPlatform platform, CandidateProfile candidate, CancellationToken ct)
     {
+        var (processedIds, processedUrls) = await VacancySources.ProcessedPostingKeysAsync(db, candidate.Id, platform.Id, ct);
         await using var lease = await sessions.AcquireAsync(workflow.BrowserProfileId!.Value, ct, platform.BrowserMode, workflowToken);
         var page = lease.Page;
         return await WithDiagnosticsAsync<IReadOnlyList<Vacancy>>(workflow, "search", page, async () =>
@@ -39,45 +52,108 @@ public sealed partial class BrowserWorkflowDriver(BrowserSessions sessions, IAge
             await using var guard = await PageGuard.CreateAsync(page, platform.Url);
             await NavigateAsync(page, platform.Url, ct);
             var collected = new Dictionary<string, Vacancy>(StringComparer.Ordinal);
+            // A result can disappear from the current DOM when the agent opens the next card.
+            // Keep the actual observed URL, never a URL synthesized by the agent.
+            var observedLinks = new Dictionary<string, string>(StringComparer.Ordinal);
+            var reviewedEmptySearch = false;
             var recovery = new RecoveryState();
             var memory = new BrowserAgentMemory();
+            bool IsProcessed(string url) => guard.Allows(url) &&
+                (processedUrls.Contains(VacancyIdentity.CanonicalUrl(url)) || processedIds.Contains(VacancyIdentity.ExternalId(url)));
+            var seenProcessed = new HashSet<string>(StringComparer.Ordinal);
             for (var step = 0; step < workflow.MaxBrowserSteps; step++)
             {
                 ct.ThrowIfCancellationRequested();
                 var observed = await ObserveAsync(page, guard, ct);
-                observed = observed with { Snapshot = observed.Snapshot with { LastActionError = recovery.LastError } };
+                foreach (var url in observed.Snapshot.Controls.Select(control => control.Href).Append(observed.Snapshot.Url).Where(guard.Allows))
+                {
+                    if (IsProcessed(url)) seenProcessed.Add(VacancyIdentity.CanonicalUrl(url));
+                    else observedLinks[CollectionLinkKey(url)] = url;
+                }
+                var knownControls = observed.Snapshot.Controls.Where(control => IsProcessed(control.Href)).ToArray();
+                var knownControlIds = knownControls.Select(control => control.Id).ToHashSet();
+                var knownLabels = knownControls.Select(ControlLabel).Where(label => label.Length >= 8).ToHashSet(StringComparer.Ordinal);
+                observed = observed with { Snapshot = observed.Snapshot with
+                {
+                    LastActionError = recovery.LastError,
+                    Controls = observed.Snapshot.Controls.Where(control => !knownControlIds.Contains(control.Id)).ToArray(),
+                    Text = knownLabels.Count == 0 ? observed.Snapshot.Text :
+                        string.Join('\n', observed.Snapshot.Text.Split('\n').Where(line => !knownLabels.Contains(line.Trim()))),
+                    VisitedPages = observed.Snapshot.VisitedPages.Where(visited => !IsProcessed(visited.Url)).ToArray()
+                }, VisualMasks = knownControls.Where(control => observed.Targets.ContainsKey(control.Id))
+                    .Select(control => observed.Targets[control.Id]).ToArray() };
                 memory.Observe(Fingerprint(observed.Snapshot) + ":" + collected.Count);
                 var action = await DecideForPageAsync(workflow, "search", page, guard, observed, new
                 {
-                    query = platform.SearchFilters, candidate, allowedHost = new Uri(platform.Url).Host, limit = workflow.MaxVacanciesPerPlatform, remainingSteps = workflow.MaxBrowserSteps - step,
-                    currentUtc = DateTime.UtcNow, workflow.FreshnessDays, workflow.RulesJson, workflow.Instructions,
-                    collected = collected.Values.Select(x => new { x.Title, x.Url }).ToArray(),
-                    task = "Discover plausible matches for later evaluation, including vacancies with uncertain requirements. Search this platform for the candidate's preferred roles. Use the publication date filter and newest-first ordering. Skip closed, archived and old vacancies. Respect FreshnessDays. For each excluded candidate, put its title, observed URL and specific exclusion reason in action.reason. Links outside allowedHost and its subdomains cannot be opened or collected; skip them and explain why. Open results as needed and collect up to limit vacancy links. Finish when the limit is reached, results are exhausted, or remainingSteps <= 2; do not open another vacancy on the last step. Do not apply during search."
+                    query = platform.SearchFilters, candidate = new { candidate.PreferredRoles, candidate.Skills, candidate.Experience,
+                        candidate.Education, candidate.Languages, candidate.Dossier, candidate.Geography, candidate.Salary,
+                        candidate.Relocation, candidate.ExcludedEmployers, candidate.Rules },
+                    allowedHost = new Uri(platform.Url).Host, limit = workflow.MaxVacanciesPerPlatform, remainingSteps = workflow.MaxBrowserSteps - step,
+                    currentUtc = DateTime.UtcNow, workflow.FreshnessDays, workflow.RulesJson,
+                    collectedCount = collected.Count, knownProcessed = seenProcessed.Count,
+                    task = "Discover plausible matches for later evaluation, including vacancies with uncertain requirements. Search this platform for the candidate's preferred roles. Use the publication date filter and newest-first ordering. Skip closed, archived and old vacancies. Respect FreshnessDays. JobFlow hides controls for already processed postings: do not open or describe those cards, even if their titles appear in page text or screenshots. Collect only new eligible links. Links outside allowedHost and its subdomains cannot be opened or collected. Finish when the limit is reached, results are exhausted, or remainingSteps <= 2. Do not apply during search."
                 }, memory, ct);
                 if (action.Action == "visual") { recovery.LastError = ""; continue; }
                 Trace(workflow, "search", action, observed.Snapshot);
+                if (action.Action == "navigate" && IsProcessed(action.Url))
+                {
+                    memory.Record("search", "navigate", "processed vacancy", page.Url, "Rejected", "",
+                        "This posting is already processed. Use the remaining result links or pagination.");
+                    continue;
+                }
                 if (observed.Snapshot.ActiveDialog.Length > 0 && action.Action is "collect" or "finish")
-                    throw new InvalidOperationException("A browser dialog is still open. Handle it or request manual attention before finishing the search.");
+                {
+                    memory.Record("search", action.Action, "dialog", page.Url, "Rejected", action.Reason, "Handle the active dialog using the current controls before collecting or finishing.");
+                    continue;
+                }
                 if (action.Action is "collect" or "finish")
                 {
-                    var links = observed.Snapshot.Controls.Select(x => x.Href).Append(page.Url).ToHashSet(StringComparer.Ordinal);
-                    foreach (var item in action.Vacancies.Take(workflow.MaxVacanciesPerPlatform))
+                    var rejected = new List<string>();
+                    foreach (var item in action.Vacancies.Where(item => !IsProcessed(item.Url)).Take(workflow.MaxVacanciesPerPlatform))
                     {
-                        if (!guard.Allows(item.Url) || !links.Contains(item.Url) || string.IsNullOrWhiteSpace(item.Title))
-                            throw new InvalidOperationException("Browser agent returned a vacancy link that was not observed on the platform.");
-                        var key = VacancyIdentity.ExternalId(item.Url);
+                        if (!guard.Allows(item.Url) || !observedLinks.TryGetValue(CollectionLinkKey(item.Url), out var actualUrl) || string.IsNullOrWhiteSpace(item.Title))
+                        {
+                            rejected.Add(item.Url);
+                            continue;
+                        }
+                        var key = VacancyIdentity.ExternalId(actualUrl);
                         if (!collected.ContainsKey(key) && collected.Count >= workflow.MaxVacanciesPerPlatform) break;
                         collected.TryAdd(key, new Vacancy
                         {
-                            JobPlatformId = platform.Id, ExternalId = VacancyIdentity.ExternalId(item.Url),
-                            Url = item.Url, Title = item.Title[..Math.Min(500, item.Title.Length)],
+                            JobPlatformId = platform.Id, ExternalId = key,
+                            Url = actualUrl, Title = item.Title[..Math.Min(500, item.Title.Length)],
                             Employer = item.Employer, Description = item.Description
                         });
                     }
                     await CheckpointAsync(workflow, platform, collected, ct);
+                    if (action.Action == "finish" && collected.Count == 0 && rejected.Count == 0 &&
+                        !reviewedEmptySearch && step + 2 < workflow.MaxBrowserSteps &&
+                        (!string.IsNullOrWhiteSpace(candidate.Geography) || !string.IsNullOrWhiteSpace(candidate.Relocation)))
+                    {
+                        reviewedEmptySearch = true;
+                        const string guidance = "No verified matches yet. Compare the actual location and filters on this results page with the candidate's geography, remote and relocation preferences. A recent or default local search is not the full search scope. If a permitted location or work mode remains unchecked, use the observed search controls to try it now. Keep explicit platform filters and hard constraints; never assume work authorization. If all permitted scopes are exhausted, finish and explain which ones were checked.";
+                        memory.Record("search", "finish", "search scope", page.Url, "ReviewScope", action.Reason, guidance);
+                        db.Audit.Add(new AuditEvent { EntityId = workflow.Id, EntityType = nameof(WorkflowDefinition),
+                            Action = "Browser/search/EmptyScopeReview", Details = JsonSerializer.Serialize(new { platformId = platform.Id, url = page.Url, action.Reason }, Json) });
+                        await db.SaveChangesAsync(ct);
+                        continue;
+                    }
+                    if (rejected.Count > 0 && collected.Count < workflow.MaxVacanciesPerPlatform)
+                    {
+                        var feedback = "Unverified URL or missing title: " + string.Join(", ", rejected.Take(3)) +
+                            ". Accepted links are saved. Open the card or copy its exact observed link and title; omit unverifiable items.";
+                        memory.Record("search", action.Action, "vacancy links", page.Url, "Rejected", action.Reason, feedback);
+                        db.Audit.Add(new AuditEvent { EntityId = workflow.Id, EntityType = nameof(WorkflowDefinition), Action = "Browser/search/CollectionRejected",
+                            Details = JsonSerializer.Serialize(new { platformId = platform.Id, rejected, acceptedTotal = collected.Count }, Json) });
+                        await db.SaveChangesAsync(ct);
+                        continue;
+                    }
                     memory.Record("search", action.Action, "vacancy links", page.Url, $"Collected {collected.Count} unique vacancies", action.Reason);
                     if (action.Action == "finish" || collected.Count >= workflow.MaxVacanciesPerPlatform)
                     {
+                        if (seenProcessed.Count > 0)
+                            db.Audit.Add(new AuditEvent { EntityId = workflow.Id, EntityType = nameof(WorkflowDefinition),
+                                Action = "Browser/search/ProcessedPostingsSkipped", Details = JsonSerializer.Serialize(new { platformId = platform.Id, count = seenProcessed.Count }, Json) });
                         await db.SaveChangesAsync(ct);
                         return collected.Values.Take(workflow.MaxVacanciesPerPlatform).ToArray();
                     }
@@ -88,6 +164,14 @@ public sealed partial class BrowserWorkflowDriver(BrowserSessions sessions, IAge
         }, ct);
     }
 
+    // LinkedIn's selected-card and job-detail URLs identify the same numeric job.
+    // Other URLs (notably ATS application forms) must match the observed URL exactly.
+    private static string CollectionLinkKey(string url)
+    {
+        var canonical = VacancyIdentity.CanonicalUrl(url);
+        return Regex.IsMatch(canonical, @"^linkedin\.com/jobs/view/[0-9]+$") ? canonical : url;
+    }
+
     public async Task ReadVacancyAsync(WorkflowDefinition workflow, JobPlatform platform, Vacancy vacancy, CancellationToken ct)
     {
         await using var lease = await sessions.AcquireAsync(workflow.BrowserProfileId!.Value, ct, platform.BrowserMode, workflowToken);
@@ -96,7 +180,9 @@ public sealed partial class BrowserWorkflowDriver(BrowserSessions sessions, IAge
             await using var guard = await PageGuard.CreateAsync(lease.Page, platform.Url);
             if (!guard.Allows(vacancy.Url)) throw new InvalidOperationException("Vacancy URL is outside the selected platform.");
             await NavigateAsync(lease.Page, vacancy.Url, ct);
-            var observed = await ObserveAsync(lease.Page, guard, ct);
+            var observed = await ObserveVacancyAsync(lease.Page, guard, ct);
+            if (Regex.IsMatch(observed.Snapshot.Text, @"(?im)^\s*Вам\s+недоступна\s+эта\s+вакансия[.!]"))
+                throw new VacancyUnavailableException("access-restricted", "Площадка сообщает, что вакансия недоступна текущему профилю.");
             if (observed.Snapshot.Text.Length < 40) throw new InvalidOperationException("Vacancy page has no readable description. Check authorization in the browser profile.");
             vacancy.Description = observed.Snapshot.Text;
             if (workflow.FreshnessDays.HasValue || workflow.IgnorePublicationAge)
@@ -109,19 +195,31 @@ public sealed partial class BrowserWorkflowDriver(BrowserSessions sessions, IAge
         Vacancy vacancy, JobApplication application, string resumePath, Func<Task> beforeSubmit, CancellationToken ct)
     {
         await using var lease = await sessions.AcquireAsync(workflow.BrowserProfileId!.Value, ct, platform.BrowserMode, workflowToken);
-        var page = lease.Page;
-        return await WithDiagnosticsAsync<BrowserResult>(workflow, "apply", page, async () =>
+        return await ApplyOnPageAsync(lease.Page, workflow, platform, candidate, vacancy, application, resumePath, beforeSubmit, ct, false);
+    }
+
+    private async Task<BrowserResult> ApplyOnPageAsync(IPage page, WorkflowDefinition workflow, JobPlatform platform, CandidateProfile candidate,
+        Vacancy vacancy, JobApplication application, string resumePath, Func<Task> beforeSubmit, CancellationToken ct, bool verifiedFormOpen, HumanActionTab? handoff = null)
+    {
+        var submitted = false;
+        var pausedBeforeSubmit = false;
+        var beforeSubmissionText = "";
+        async Task<BrowserResult> RunAsync()
         {
             await using var guard = await PageGuard.CreateAsync(page, platform.Url);
+            using var automation = handoff?.AllowGuardedAutomation();
+            var continuing = handoff != null;
             if (!guard.Allows(vacancy.Url)) throw new InvalidOperationException("Application URL is outside the selected platform.");
-            await NavigateAsync(page, vacancy.Url, ct);
-            if (workflow.FreshnessDays.HasValue)
+            if (!verifiedFormOpen && !continuing) await NavigateAsync(page, vacancy.Url, ct);
+            if (!verifiedFormOpen && !continuing && workflow.FreshnessDays.HasValue)
             {
-                var initial = await ObserveAsync(page, guard, ct);
+                var initial = await ObserveVacancyAsync(page, guard, ct);
                 await VerifyFreshnessAsync(workflow, page, vacancy, initial.Snapshot.Text, ct);
             }
-            var submitted = false;
-            var beforeSubmissionText = "";
+            var needsFormEvidence = verifiedFormOpen || NeedsApprovedFormEvidence(workflow, vacancy);
+            var acceptTerms = workflow.AutoSubmit && (continuing || application.State == ApplicationState.ReadyToSubmit) &&
+                JsonSerializer.Deserialize<SearchRules>(workflow.RulesJson, Json)?.AcceptRequiredApplicationTerms == true;
+            bool? attachedViaToggle = null;
             var recovery = new RecoveryState();
             var memory = new BrowserAgentMemory();
             for (var step = 0; step < workflow.MaxBrowserSteps; step++)
@@ -132,6 +230,15 @@ public sealed partial class BrowserWorkflowDriver(BrowserSessions sessions, IAge
                 memory.Observe(Fingerprint(observed.Snapshot));
                 if (!submitted && AlreadyApplied.IsMatch(observed.Snapshot.Text))
                     throw new InvalidOperationException("The platform says this vacancy has already been applied to.");
+                if (!submitted && await HumanChallengeRemainsAsync(page, ct))
+                    throw new HumanReviewRequiredException("Площадка ожидает ручного прохождения CAPTCHA. Отправки не было.");
+                if (!submitted && acceptTerms && guard.Allows(page.Url) && !IsClosed(observed.Snapshot.Text) &&
+                    await AcceptApplicationTermsAsync(page, application, vacancy, ct)) continue;
+                if (!submitted && verifiedFormOpen && attachedViaToggle == null && !IsClosed(observed.Snapshot.Text))
+                {
+                    attachedViaToggle = await AttachViaCvToggleAsync(page, guard, vacancy, resumePath, ct);
+                    if (attachedViaToggle == true) continue;
+                }
                 if (!submitted && IsHeadHunterVacancy(vacancy.Url, out _) && guard.Allows(page.Url))
                 {
                     // The native submit phase opens a fresh page; the resume or its visibility may have changed since the probe.
@@ -149,15 +256,22 @@ public sealed partial class BrowserWorkflowDriver(BrowserSessions sessions, IAge
                 {
                     candidate, vacancy = new { vacancy.Title, vacancy.Employer, vacancy.Url },
                     application.CoverLetter, resume = Path.GetFileName(resumePath),
-                    submissionAuthorized = !submitted && workflow.AutoSubmit && application.State == ApplicationState.ReadyToSubmit,
+                    termsPermission = acceptTerms ? PermittedTermsGuidance : "No permission to accept application terms.",
+                    approvedPdfAttachedByJobFlow = attachedViaToggle == true,
+                    fullLetterPresent = !submitted && verifiedFormOpen && await page.Locator("form:visible textarea:visible")
+                        .EvaluateAllAsync<bool>("(fields, expected) => fields.some(el => el.value.replace(/\\r\\n/g, '\\n') === expected)", application.CoverLetter.Replace("\r\n","\n")),
+                    submissionAuthorized = !submitted && workflow.AutoSubmit && (continuing || application.State == ApplicationState.ReadyToSubmit),
                     task = submitted ? "Read the application receipt. Do not interact with submission controls again." :
                         """
                         Prepare the application using the supplied facts, letter and resume. Stop for login, CAPTCHA or required answers not supported by candidate facts.
+                        Use confirmed answers only for factual questions with the same meaning. Respect termsPermission. Never check legal declarations yourself, sign or enable marketing.
+                        If the form offers an "I want to attach my CV" checkbox or its label, select it to expose the PDF upload. That is not a legal declaration.
+                        The snapshot truncates long field values. fullLetterPresent checks the complete text, not its preview. Do not upload again when approvedPdfAttachedByJobFlow is true.
                         When submissionAuthorized is true, the application is already approved: the fact that a button actually sends this application is not a blocker.
                         For the final send control marked isSubmit or maySubmit, return action "submit", never "click". This includes a one-click Apply/Respond button when the observed page makes clear it sends this application immediately and no required data or answers are missing. An ordinary "click" cannot send and a blocked POST is not a submission.
                         Use "click" only for a control that opens a form or navigates. If the effect of a control is unclear or a required answer is missing, stop and name that specific uncertainty. Never infer an answer from approval alone.
                         """
-                }, memory, ct);
+                }, memory, ct, allowVisual: !needsFormEvidence);
                 if (action.Action == "visual") { recovery.LastError = ""; continue; }
                 Trace(workflow, phase, action, observed.Snapshot);
                 if (submitted)
@@ -172,16 +286,24 @@ public sealed partial class BrowserWorkflowDriver(BrowserSessions sessions, IAge
                 }
                 if (action.Action == "submit")
                 {
-                    if (workflow.FreshnessDays.HasValue && (vacancy.Availability != "Open" || vacancy.PublishedAt == null ||
+                    if (workflow.FreshnessDays.HasValue && (!needsFormEvidence && (vacancy.Availability != "Open" || vacancy.PublishedAt == null) ||
                         vacancy.PublishedAt < DateTime.UtcNow.AddDays(-workflow.FreshnessDays.Value) || Closed.IsMatch(observed.Snapshot.Text)))
                         throw new InvalidOperationException("Vacancy is closed, stale or its freshness could not be verified. Submission stopped.");
                     var control = await GetControlAsync(page, guard, observed, action.Target, ct);
+                    if (needsFormEvidence && !await IsApprovedFormControlAsync(page, control.Locator, vacancy))
+                        throw new HumanReviewRequiredException("Не подтверждена форма именно этой вакансии. Отправки не было.");
                     if (!control.Info.IsSubmit && !control.Info.MaySubmit) throw new InvalidOperationException("The agent did not choose a recognized application submission control.");
                     var invalid = await control.Locator.EvaluateAsync<string[]>("""
                         el => el.form ? Array.from(el.form.elements).filter(x => x.willValidate && !x.checkValidity())
                             .map(x => x.getAttribute('aria-label') || x.name || x.type) : []
                         """);
                     if (invalid.Length > 0) throw new InvalidOperationException("Required application fields are incomplete: " + string.Join(", ", invalid.Take(8)));
+                    if (continuing) await VerifyResumedMaterialsAsync(control.Locator, resumePath, application.CoverLetter, ct);
+                    if (needsFormEvidence && !await control.Locator.EvaluateAsync<bool>("""
+                        (el, name) => [...(el.form?.elements ?? [])].some(field =>
+                            field.type === 'file' && [...(field.files ?? [])].some(file => file.name === name))
+                        """, Path.GetFileName(resumePath)))
+                        throw new HumanReviewRequiredException("В форме не подтверждено вложение одобренного PDF. Отправки не было.");
                     ct.ThrowIfCancellationRequested();
                     beforeSubmissionText = observed.Snapshot.Text;
                     await beforeSubmit();
@@ -192,11 +314,24 @@ public sealed partial class BrowserWorkflowDriver(BrowserSessions sessions, IAge
                     await control.Locator.ClickAsync();
                     await SettleAsync(page, ct);
                 }
-                else await ActWithRecoveryAsync(workflow, page, guard, observed, action, "apply", resumePath, recovery, memory, ct);
+                else await ActWithRecoveryAsync(workflow, page, guard, observed, action, "apply", resumePath, recovery, memory, ct,
+                    approvedForm: needsFormEvidence ? vacancy : null);
             }
             if (submitted) throw new InvalidOperationException("Submission was attempted, but no receipt appeared within the browser step limit.");
             throw new InvalidOperationException("Application preparation reached its browser step limit.");
-        }, ct);
+        }
+        return await WithDiagnosticsAsync<BrowserResult>(workflow, "apply", page, async () =>
+        {
+            try { return await RunAsync(); }
+            catch (Exception ex) when (!ct.IsCancellationRequested && !page.IsClosed &&
+                (submitted || ex is HumanReviewRequiredException) && new PageGuard(page, new Uri(platform.Url)).Allows(page.Url))
+            {
+                await PauseForHumanAsync(page, workflow, platform, vacancy, application, resumePath, submitted,
+                    beforeSubmissionText, verifiedFormOpen, external: false, reason: ex.Message, ct: ct);
+                pausedBeforeSubmit = !submitted;
+                throw new HumanReviewRequiredException(ex.Message + " Вкладка сохранена. Откройте карточку отклика.");
+            }
+        }, ct, skipDiagnostics: () => pausedBeforeSubmit);
     }
 
     private async Task<BrowserAction> DecideAsync(WorkflowDefinition workflow, string phase, BrowserSnapshot snapshot, object task, BrowserAgentMemory memory, CancellationToken ct)
@@ -207,6 +342,8 @@ public sealed partial class BrowserWorkflowDriver(BrowserSessions sessions, IAge
             (phase == "search" ? VacancyAssessmentPolicy.Search + "\n" : "") +
             "When activeDialog is present, handle that dialog first using its observed controls; stop for login, CAPTCHA or unsupported answers. " +
             "During search, page.visitedPages contains previously observed GET pages that you may navigate back to, including the results list. Use their exact URLs; never invent a return URL. " +
+            (phase == "search" ? "If a job card has no href, click its current card control, inspect the selected job and collect its observed URL (including currentJobId) before opening the next card. " +
+                "If pagination changes or a screenshot action fails, inspect the refreshed controls. Use navigate with the observed pagination href if present, or collect confirmed cards before trying another page. If memory records rejected items, correct or omit only those items; checkpointed vacancies are retained. " : "") +
             "Custom dropdowns may be div/span/combobox controls. Click the dropdown, then click its observed option or label. Use select only for native SELECT elements. Search filter checkboxes/radios may use check; never enable subscriptions or marketing. " +
             "Use memory.recentActions and pageChanged to track what already happened. Memory contains historical actions, not current target IDs. Do not redo completed filter steps or reopen a closed panel just to repeat a missing button. " +
             "Executed means only that the browser action returned, not that the task succeeded. If memory.warning is present, change strategy or return blocked with a useful reason. " +
@@ -226,19 +363,11 @@ public sealed partial class BrowserWorkflowDriver(BrowserSessions sessions, IAge
 
     private async Task CheckpointAsync(WorkflowDefinition workflow, JobPlatform platform, Dictionary<string, Vacancy> found, CancellationToken ct)
     {
-        foreach (var entry in found.ToArray())
+        var pending = found.Where(x => db.Entry(x.Value).State == EntityState.Detached).ToArray();
+        if (pending.Length > 0)
         {
-            var vacancy = entry.Value;
-            if (db.Entry(vacancy).State != EntityState.Detached) continue;
-            var existing = await db.Vacancies.SingleOrDefaultAsync(x => x.JobPlatformId == platform.Id && x.ExternalId == vacancy.ExternalId, ct);
-            if (existing == null) db.Add(vacancy);
-            else
-            {
-                existing.Title = vacancy.Title; existing.Url = vacancy.Url;
-                if (vacancy.Employer.Length > 0) existing.Employer = vacancy.Employer;
-                if (vacancy.Description.Length > 0) existing.Description = vacancy.Description;
-                found[entry.Key] = existing;
-            }
+            var resolved = await VacancySources.ReconcileDiscoveryAsync(db, platform.Id, pending.Select(x => x.Value), ct);
+            foreach (var entry in pending) found[entry.Key] = resolved[entry.Value.ExternalId];
         }
         db.Audit.Add(new AuditEvent { EntityId = workflow.Id, EntityType = nameof(WorkflowDefinition), Action = "Browser/search/Checkpoint",
             Details = JsonSerializer.Serialize(new { count = found.Count, platformId = platform.Id, browserMode = sessions.GetMode(workflow.BrowserProfileId ?? Guid.Empty),
@@ -247,7 +376,7 @@ public sealed partial class BrowserWorkflowDriver(BrowserSessions sessions, IAge
     }
 
     private async Task ActWithRecoveryAsync(WorkflowDefinition workflow, IPage page, PageGuard guard, ObservedPage observed,
-        BrowserAction action, string phase, string? resume, RecoveryState recovery, BrowserAgentMemory memory, CancellationToken ct, bool readOnly = false)
+        BrowserAction action, string phase, string? resume, RecoveryState recovery, BrowserAgentMemory memory, CancellationToken ct, bool readOnly = false, Vacancy? approvedForm = null)
     {
         var info = observed.Snapshot.Controls.SingleOrDefault(x => x.Id == action.Target);
         var safeToRecover = action.Action is "navigate" or "fill" or "select" or "check" ||
@@ -255,7 +384,7 @@ public sealed partial class BrowserWorkflowDriver(BrowserSessions sessions, IAge
                 phase == "search" && Regex.IsMatch(info.Label, "search|найти|поиск", RegexOptions.IgnoreCase));
         try
         {
-            await ActAsync(page, guard, observed, action, phase, resume, ct);
+            await ActAsync(page, guard, observed, action, phase, resume, ct, approvedForm);
             memory.Record(phase, action.Action, info == null ? action.Target : ControlLabel(info), page.Url, "Executed", action.Reason);
             db.Audit.Add(new AuditEvent { EntityId = workflow.Id, EntityType = nameof(WorkflowDefinition), Action = "Browser/" + phase + "/ActionCompleted",
                 Details = JsonSerializer.Serialize(new { action = action.Action, browserMode = sessions.GetMode(workflow.BrowserProfileId ?? Guid.Empty), requestedUrl = action.Action == "navigate" ? action.Url : "", actualUrl = page.Url }, Json) });
@@ -276,13 +405,14 @@ public sealed partial class BrowserWorkflowDriver(BrowserSessions sessions, IAge
         }
     }
 
-    private async Task<T> WithDiagnosticsAsync<T>(WorkflowDefinition workflow, string phase, IPage page, Func<Task<T>> operation, CancellationToken ct)
+    private async Task<T> WithDiagnosticsAsync<T>(WorkflowDefinition workflow, string phase, IPage page, Func<Task<T>> operation, CancellationToken ct,
+        Func<bool>? skipDiagnostics = null)
     {
         page.SetDefaultTimeout(settings.ActionTimeoutSeconds * 1000);
         try { return await operation(); }
         catch (VacancyUnavailableException) { throw; }
         catch (ModelProviderException) { throw; }
-        catch (Exception ex) when (!ct.IsCancellationRequested)
+        catch (Exception ex) when (!ct.IsCancellationRequested && skipDiagnostics?.Invoke() != true)
         {
             var message = ex.Message[..Math.Min(1400, ex.Message.Length)];
             var id = Guid.NewGuid();
@@ -299,7 +429,7 @@ public sealed partial class BrowserWorkflowDriver(BrowserSessions sessions, IAge
                     try
                     {
                         await page.ScreenshotAsync(new() { Path = Path.Combine(directory, "screen.jpg"), Type = ScreenshotType.Jpeg,
-                            Quality = 65, Timeout = 3000, Mask = new[] { page.Locator("input[type=password]") } });
+                    Quality = 65, Timeout = 3000, Mask = new[] { page.Locator("input:not([type=hidden]),textarea,[contenteditable=true]") } });
                         screenshot = true;
                     }
                     catch (Exception captureError) when (captureError is PlaywrightException or TimeoutException) { }
@@ -334,7 +464,7 @@ public sealed partial class BrowserWorkflowDriver(BrowserSessions sessions, IAge
         }
     }
 
-    private async Task ActAsync(IPage page, PageGuard guard, ObservedPage observed, BrowserAction action, string phase, string? resume, CancellationToken ct)
+    private async Task ActAsync(IPage page, PageGuard guard, ObservedPage observed, BrowserAction action, string phase, string? resume, CancellationToken ct, Vacancy? approvedForm = null)
     {
         ct.ThrowIfCancellationRequested();
         if (action.Action == "blocked") throw new HumanReviewRequiredException("Browser needs attention: " + action.Reason);
@@ -348,6 +478,22 @@ public sealed partial class BrowserWorkflowDriver(BrowserSessions sessions, IAge
             await NavigateAsync(page, action.Url, ct); return;
         }
         var control = await GetControlAsync(page, guard, observed, action.Target, ct);
+        if (approvedForm != null && action.Action is "fill" or "upload" or "check" or "select" &&
+            !await IsApprovedFormControlAsync(page, control.Locator, approvedForm))
+            throw new HumanReviewRequiredException("Не подтверждена форма именно этой вакансии. Отправки не было.");
+        if (phase == "apply" && ProfileAnswers.IsPersonalDeclaration(control.Info.Label))
+            throw new HumanReviewRequiredException("Это поле требует личного решения кандидата: " + control.Info.Label);
+        if (phase == "apply" && action.Action is "check" or "click")
+        {
+            var checkboxText = await control.Locator.EvaluateAsync<string>("""
+                el => {
+                  const box = el.closest('label')?.control || el;
+                  return box.type === 'checkbox' ? [...(box.labels || [])].map(l=>l.textContent).join(' ') : '';
+                }
+                """);
+            if (ProfileAnswers.IsPersonalDeclaration(checkboxText))
+                throw new HumanReviewRequiredException("Это поле требует личного решения кандидата: " + checkboxText.Trim());
+        }
         switch (action.Action)
         {
             case "click":
@@ -497,6 +643,7 @@ public sealed partial class BrowserWorkflowDriver(BrowserSessions sessions, IAge
                   };
                   const core = 'a[href],button,input,textarea,select,[role=button],[role=checkbox],[role=radio],[role=combobox],[role=listbox],[role=option],[role=menuitem],[role=menuitemradio],[aria-haspopup],[tabindex]:not([tabindex="-1"]),[contenteditable=true],label';
                   const accepted = el => visible(el) && reachable(el) && !['hidden','password'].includes(el.type) &&
+                    !el.closest('.g-recaptcha,.h-captcha,.cf-turnstile,[data-qa*=captcha i],[name*=captcha i],[name="cf-turnstile-response"],[autocomplete="one-time-code"]') &&
                     (el.tagName !== 'LABEL' || ['checkbox','radio'].includes(el.control?.type));
                   const candidates = new Set(Array.from(scope?.querySelectorAll(core) || []).filter(accepted));
                   // Some sites expose clickable dropdowns as plain DIV/SPAN with a pointer
@@ -574,13 +721,53 @@ public sealed partial class BrowserWorkflowDriver(BrowserSessions sessions, IAge
         schema["properties"]!["availabilityEvidence"]!["enum"] = JsonSerializer.SerializeToNode(FreshnessEvidenceChoices(evidence, actionLabels).Keys.Prepend(""));
         return schema.ToJsonString();
     }
+    private static async Task<ObservedPage> ObserveVacancyAsync(IPage page, PageGuard guard, CancellationToken ct)
+    {
+        var observed = await ObserveAsync(page, guard, ct);
+        var snapshot = observed.Snapshot;
+        if (snapshot.ActiveDialog.Length == 0 || !Regex.IsMatch(snapshot.Text, "cookies?|куки", RegexOptions.IgnoreCase))
+            return observed;
+        var reject = snapshot.Controls.Where(x => !x.Disabled && !x.IsSubmit &&
+            Regex.IsMatch(x.Label.Trim(), "^(Reject all|Reject all cookies|Decline all|Отклонить все)$", RegexOptions.IgnoreCase)).ToArray();
+        if (reject.Length != 1) return observed;
+        var control = await GetControlAsync(page, guard, observed, reject[0].Id, ct);
+        await control.Locator.ClickAsync();
+        await SettleAsync(page, ct);
+        return await ObserveAsync(page, guard, ct);
+    }
+
+    private static bool NeedsApprovedFormEvidence(WorkflowDefinition workflow, Vacancy vacancy) =>
+        workflow.SendsApprovedOnly() && (vacancy.Availability != "Open" || !vacancy.PublishedAt.HasValue);
+
+    private static async Task<bool> IsApprovedFormControlAsync(IPage page, ILocator control, Vacancy vacancy)
+    {
+        var posting = new Uri(vacancy.Url);
+        var current = new Uri(page.Url);
+        var linkedForm = current.Authority == posting.Authority && current.Scheme == posting.Scheme &&
+            current.Segments.Last().Trim('/') == posting.Segments.Last().Trim('/') &&
+            current.AbsolutePath.Contains("/apply/", StringComparison.OrdinalIgnoreCase);
+        if (!linkedForm && VacancyIdentity.CanonicalUrl(page.Url) != VacancyIdentity.CanonicalUrl(vacancy.Url)) return false;
+        return await control.EvaluateAsync<bool>("""
+            (el, title) => {
+              const normalize = value => value.toLowerCase().replace(/[^\p{L}\p{N}+#]+/gu, ' ').trim();
+              const posting = [...document.querySelectorAll('h1,h2,[role=heading]')]
+                .some(h => normalize(h.textContent).replace(/^apply (?:to|for) /, '') === title);
+              const form = el.form || el.closest('form');
+              return posting && title.length > 0 && !!form && form.getClientRects().length > 0 &&
+                !!form.querySelector('input[type=email],input[autocomplete=email]') &&
+                (!!form.querySelector('input[type=file]') || [...form.querySelectorAll('textarea')]
+                  .some(t => /cover.?letter|сопроводительн/i.test(t.name + ' ' + t.placeholder)));
+            }
+            """, NormalizeEvidence(vacancy.Title));
+    }
+
     private async Task VerifyFreshnessAsync(WorkflowDefinition workflow, IPage page, Vacancy vacancy, string text, CancellationToken ct)
     {
         var structured = await page.Locator("script[type='application/ld+json']").AllTextContentsAsync();
-        var evidence = text + "\nStructured JobPosting data:\n" + string.Join("\n", structured).Substring(0, Math.Min(20000, string.Join("\n", structured).Length));
-        vacancy.VerifiedAt = DateTime.UtcNow;
+        var now = DateTime.UtcNow;
+        vacancy.VerifiedAt = now;
         if (IsClosed(text)) { vacancy.Availability = "Closed"; throw new VacancyUnavailableException("closed", "Вакансия закрыта или перенесена работодателем в архив."); }
-        var sources = PublicationDates.Sources(text, structured, page.Url, DateTime.UtcNow);
+        var sources = PublicationDates.Sources(text, structured, page.Url, now);
         if (PublicationDates.Conflicting(sources))
         {
             vacancy.Availability = "Unknown";
@@ -591,6 +778,26 @@ public sealed partial class BrowserWorkflowDriver(BrowserSessions sessions, IAge
             await db.SaveChangesAsync(ct);
             throw new HumanReviewRequiredException("Даты публикации противоречат друг другу: " + string.Join("; ", sources.Select(x => $"{x.Source}: {x.CalendarDate:yyyy-MM-dd}")) + ". Нужно уточнение.");
         }
+        var localDate = sources.OrderByDescending(x => x.Source == "JobPosting.datePosted").FirstOrDefault();
+        if (localDate?.PublishedAtUtc is { } published && published <= now &&
+            !structured.Any(script => script.Contains("\"validThrough\"", StringComparison.Ordinal)) &&
+            VacancyIdentity.CanonicalUrl(page.Url) == VacancyIdentity.CanonicalUrl(vacancy.Url) && !AlreadyApplied.IsMatch(text) &&
+            await VerifiedPostingApplyLabelAsync(page, vacancy) is { } applyLabel)
+        {
+            vacancy.Availability = "Open";
+            vacancy.PublishedAt = published;
+            vacancy.PublicationEvidence = localDate.Evidence;
+            var old = !workflow.IgnorePublicationAge && workflow.FreshnessDays is int days && published < now.AddDays(-days);
+            db.Audit.Add(new AuditEvent { EntityId = vacancy.Id, EntityType = nameof(Vacancy), Action = "VacancyFreshnessChecked",
+                Details = JsonSerializer.Serialize(new { workflowId = workflow.Id, vacancy.Url, vacancy.Availability, vacancy.PublishedAt,
+                    publicationEvidence = localDate.Evidence, dateSource = localDate.Source, statusEvidence = applyLabel,
+                    validationFailures = old ? new[] { "Publication date exceeds the configured age limit." } : [],
+                    method = "page", executionId = (Guid?)null }, Json) });
+            if (old) throw new VacancyUnavailableException("stale", $"Вакансия опубликована {published:dd.MM.yyyy}; лимит актуальности — {workflow.FreshnessDays} дн.");
+            return;
+        }
+        var structuredText = string.Join("\n", structured);
+        var evidence = text + "\nStructured JobPosting data:\n" + structuredText[..Math.Min(20000, structuredText.Length)];
         var actionLabels = await page.Locator("button,a,[role=button]").AllInnerTextsAsync();
         var availabilityEvidenceChoices = FreshnessEvidenceChoices(text, actionLabels);
         var outputSchema = FreshnessSchemaFor(text, actionLabels);
@@ -616,7 +823,7 @@ public sealed partial class BrowserWorkflowDriver(BrowserSessions sessions, IAge
         var authoritative = sources.FirstOrDefault(x => x.Source == "JobPosting.datePosted" && x.PublishedAtUtc.HasValue);
         vacancy.PublishedAt = authoritative?.PublishedAtUtc ?? (DateTimeOffset.TryParse(modelPublishedAt, System.Globalization.CultureInfo.InvariantCulture,
             System.Globalization.DateTimeStyles.AssumeUniversal, out var date) && resolved.HasValue && resolved.Value.Date == date.UtcDateTime.Date &&
-            EvidenceText.Contains(evidence, quote) ? date.UtcDateTime : null);
+            EvidenceText.Contains(text, quote) ? date.UtcDateTime : null);
         if (authoritative != null) quote = authoritative.Evidence;
         vacancy.PublicationEvidence = quote;
         var validationFailures = new List<string>();
@@ -635,8 +842,27 @@ public sealed partial class BrowserWorkflowDriver(BrowserSessions sessions, IAge
             throw new VacancyUnavailableException("closed", "Вакансия больше не принимает отклики.");
         if (stale)
             throw new VacancyUnavailableException("stale", $"Вакансия опубликована {vacancy.PublishedAt:dd.MM.yyyy}; лимит актуальности — {workflow.FreshnessDays} дн.");
+        // An approved posting may omit the date. Permit only a read-only probe here;
+        // the native send path must verify the actual form before entering candidate data.
+        if (NeedsApprovedFormEvidence(workflow, vacancy) && modelAvailability != "Closed" &&
+            (vacancy.PublishedAt.HasValue || sources.Length == 0) &&
+            !(vacancy.PublishedAt > DateTime.UtcNow.AddMinutes(5)) &&
+            VacancyIdentity.CanonicalUrl(page.Url) == VacancyIdentity.CanonicalUrl(vacancy.Url) &&
+            NormalizeEvidence(vacancy.Title).Length > 0 && NormalizeEvidence(text).Contains(NormalizeEvidence(vacancy.Title)))
+            return;
         if (validationFailures.Count > 0)
             throw new HumanReviewRequiredException("Не удалось подтвердить актуальность или открытый статус вакансии. " + string.Join(" ", validationFailures));
+    }
+    private static async Task<string?> VerifiedPostingApplyLabelAsync(IPage page, Vacancy vacancy)
+    {
+        // These controls are owned by the posting header, unlike generic Apply links in recommendations.
+        var controls = page.Locator("[data-qa='vacancy-response-link-top']:visible, .job-details-jobs-unified-top-card__container--two-pane .jobs-apply-button:visible, .job-details-jobs-unified-top-card__container .jobs-apply-button:visible");
+        if (await controls.CountAsync() != 1 || !await controls.IsEnabledAsync()) return null;
+        var headings = page.Locator("h1:visible");
+        if (await headings.CountAsync() != 1 ||
+            NormalizeEvidence(await headings.InnerTextAsync()).Trim() != NormalizeEvidence(vacancy.Title).Trim()) return null;
+        var label = (await controls.InnerTextAsync()).Trim();
+        return Regex.IsMatch(label, @"^(откликнуться|apply|easy apply|apply now)$", RegexOptions.IgnoreCase) ? label : null;
     }
     public static DateTime? ResolvePublicationDate(string evidence, DateTime now) => PublicationDates.Resolve(evidence, now);
 
@@ -658,7 +884,10 @@ public sealed partial class BrowserWorkflowDriver(BrowserSessions sessions, IAge
         public int[] Viewport { get; init; } = [];
     }
     private sealed record VisitedPage(string Url, string Title);
-    private sealed record ObservedPage(BrowserSnapshot Snapshot, Dictionary<string, ILocator> Targets);
+    private sealed record ObservedPage(BrowserSnapshot Snapshot, Dictionary<string, ILocator> Targets)
+    {
+        public ILocator[] VisualMasks { get; init; } = [];
+    }
 
     private sealed class PageGuard(IPage page, Uri platform) : IAsyncDisposable
     {
@@ -714,6 +943,9 @@ public sealed partial class BrowserWorkflowDriver(BrowserSessions sessions, IAge
             var guard = new PageGuard(page, new Uri(url));
             guard.handler = async route =>
             {
+                // Load the real provider's embedded widget; the automation never controls it.
+                if (route.Request.Frame != page.MainFrame && HumanActionTab.IsChallengeProvider(route.Request.Url))
+                { await route.FallbackAsync(); return; }
                 var readPost = route.Request.Method == "POST" && guard.Allows(route.Request.Url) &&
                     (guard.SearchPostUrl == route.Request.Url || IsReadQuery(route.Request.PostData));
                 if (route.Request.IsNavigationRequest && !guard.Allows(route.Request.Url) ||
@@ -756,13 +988,28 @@ public static class VacancyIdentity
     {
         var uri = new Uri(value, UriKind.Absolute);
         var host = uri.IdnHost.ToLowerInvariant();
+        var path = uri.AbsolutePath.TrimEnd('/');
+        var port = uri.IsDefaultPort ? "" : ":" + uri.Port;
+        if (host == "linkedin.com" || host.EndsWith(".linkedin.com", StringComparison.Ordinal))
+        {
+            var direct = Regex.Match(path, @"^/jobs/view/(?:[^/]+-)?([0-9]+)$", RegexOptions.IgnoreCase);
+            var selected = Regex.Match(uri.Query, @"(?:^\?|&)currentJobId=([0-9]+)(?:&|$)", RegexOptions.IgnoreCase);
+            var job = direct.Success ? direct : Regex.IsMatch(path, @"^/jobs(?:/search(?:-results)?|/collections(?:/[^/]+)?)?$") ? selected : Match.Empty;
+            if (job.Success) return "linkedin.com" + port + "/jobs/view/" + job.Groups[1].Value;
+        }
         var hhVacancy = Regex.IsMatch(uri.AbsolutePath, "^/vacancy/[0-9]+/?$");
         if (host == "www.hh.ru" || hhVacancy && host.EndsWith(".hh.ru", StringComparison.Ordinal)) host = "hh.ru";
+        if (hhVacancy && host.EndsWith(".rabota.by", StringComparison.Ordinal)) host = "rabota.by";
         if (host == "boards.greenhouse.io") host = "job-boards.greenhouse.io";
+        if (host == "job-boards.greenhouse.io" && Regex.IsMatch(path, @"^/[^/]+/jobs/[0-9]+$"))
+            return host + port + path;
+        if (host is "jobs.lever.co" or "jobs.eu.lever.co" &&
+            Regex.Match(path, @"^(/[^/]+/[a-fA-F0-9-]{36})(?:/apply)?$") is { Success: true } lever)
+            return host + port + lever.Groups[1].Value;
         if (host.EndsWith(".linkedin.com", StringComparison.Ordinal) && uri.AbsolutePath.StartsWith("/jobs/view/", StringComparison.Ordinal))
             host = "linkedin.com";
         var query = string.Join("&", uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries)
-            .Where(x => !x.StartsWith("utm_", StringComparison.OrdinalIgnoreCase) && !x.StartsWith("gh_src=", StringComparison.OrdinalIgnoreCase) && !x.StartsWith("from=", StringComparison.OrdinalIgnoreCase))
+            .Where(x => !x.StartsWith("utm_", StringComparison.OrdinalIgnoreCase))
             .Order(StringComparer.Ordinal));
         if (hhVacancy && host is "hh.ru" or "rabota.by") query = "";
         if (host == "linkedin.com" && uri.AbsolutePath.StartsWith("/jobs/view/", StringComparison.Ordinal)) query = "";

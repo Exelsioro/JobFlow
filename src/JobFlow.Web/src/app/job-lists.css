@@ -1,0 +1,75 @@
+/* Both worklists use the workspace palette. Only the catalogue expands in place. */
+.job-tools, .queue-switch, .catalogue-actions { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
+.job-tools { margin:12px 0; }
+.job-tools .job-search { flex:1 1 200px; max-width:440px; }
+.job-tools input[type=search], .job-tools select, .state-filter summary { font-size:14px; }
+.job-tools select { max-width:235px; }
+.job-tools .checkbox { align-self:center; padding-inline:6px; }
+.job-count { margin-inline-start:auto; color:var(--muted); font-size:13px; font-variant-numeric:tabular-nums; }
+.job-tools input::placeholder { color:var(--muted); opacity:1; }
+.queue-switch { gap:16px; border-bottom:1px solid var(--line); }
+.queue-switch button { border-radius:0; background:transparent; color:var(--muted); padding:5px 0; border:0; border-bottom:2px solid transparent; font-size:14px; }
+.queue-switch button[aria-pressed=true] { border-bottom-color:var(--accent); color:var(--accent); }
+.queue-switch b { font-size:12px; font-variant-numeric:tabular-nums; color:var(--muted); }
+.state-filter { position:relative; }
+.state-filter summary { cursor:pointer; border:1px solid var(--control); background:var(--surface); padding:10px 12px; border-radius:5px; }
+.state-menu { position:absolute; top:100%; left:0; z-index:2; width:min(260px,80vw); max-height:44vh; overflow:auto; background:var(--surface); border:1px solid var(--control); border-radius:5px; padding:4px 10px; }
+.state-menu label { font-size:13px; font-weight:500; }
+.job-catalogue, .job-queue { background:var(--surface); border:1px solid var(--line); border-radius:6px; }
+.catalogue-heading, .vacancy-entry>summary { display:grid; grid-template-columns:minmax(0,2.6fr) minmax(0,1fr) minmax(0,1fr) minmax(90px,.6fr); align-items:center; gap:12px; padding:8px 14px 8px 36px; }
+.catalogue-heading, .job-queue th { background:var(--subtle); color:var(--muted); font-size:12px; font-weight:650; }
+.vacancy-entry { border-top:1px solid var(--line); }
+.vacancy-entry>summary { position:relative; min-height:60px; cursor:pointer; list-style:none; overflow-wrap:anywhere; }
+.vacancy-entry summary::-webkit-details-marker { display:none; }
+.vacancy-entry>summary::before { content:""; width:6px; height:6px; position:absolute; left:15px; top:calc(50% - 4px); border:solid var(--muted); border-width:1.5px 1.5px 0 0; transform:rotate(45deg); }
+.vacancy-entry[open]>summary::before { transform:rotate(135deg); }
+.vacancy-entry>summary:hover, .vacancy-entry[open]>summary, .job-queue tbody tr:hover { background:var(--subtle); }
+.job-identity strong { display:block; font-size:15px; line-height:1.35; font-weight:650; }
+.job-identity small, .job-date small, .job-queue td small, .external-ref { display:block; margin-top:2px; font-size:12px; color:var(--muted); }
+.job-source, .job-date, .queue-date { font-size:13px; color:var(--muted); }
+.job-date, .queue-date { font-variant-numeric:tabular-nums; white-space:nowrap; }
+.verdict { color:var(--muted); font-size:13px; font-weight:600; }
+.verdict[data-verdict=Proceed] { color:var(--accent); }
+.verdict[data-verdict=NeedsReview] { color:var(--warning-ink); }
+.verdict[data-verdict=Reject] { color:var(--danger); }
+.vacancy-sheet { display:grid; grid-template-columns:minmax(0,1.25fr) minmax(0,1fr); gap:24px; padding:18px 24px 20px 36px; }
+.vacancy-sheet h3 { font-size:14px; margin:0 0 4px; }
+.vacancy-sheet p, .vacancy-sheet li { font-size:14px; overflow-wrap:anywhere; }
+.vacancy-sheet .posting-description { white-space:pre-line; max-height:18rem; overflow:auto; }
+.posting-source { margin-right:12px; font-size:14px; }
+.catalogue-actions a, .catalogue-actions button { font-size:13px; }
+.job-queue table { table-layout:fixed; }
+.job-queue th:first-child { width:42%; }
+.job-queue th:nth-child(2) { width:24%; }
+.job-queue th:nth-child(3) { width:13%; }
+.job-queue table :is(th,td) { padding:9px 12px; vertical-align:middle; }
+.queue-action { display:inline-flex; align-items:center; min-height:36px; font-size:14px; font-weight:600; }
+.application-status[data-state=AwaitingHumanAction] { background:var(--warning-bg); color:var(--warning-ink); }
+.application-status[data-state=EmployerResponded] { background:var(--positive-bg); color:var(--positive-ink); }
+.application-clarification>summary { font-weight:650; }
+@media(max-width:1000px){
+  .job-tools .job-search { max-width:none; }
+  .job-tools select { max-width:200px; }
+  .job-queue th:first-child { width:36%; }
+}
+@media(max-width:760px){
+  .job-tools { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .job-tools .job-search { grid-column:1/-1; }
+  .queue-switch + .job-tools .job-count { grid-column:1/-1; }
+  .job-tools select { width:100%; max-width:none; }
+  .queue-switch { gap:12px; }
+  .catalogue-heading { display:none; }
+  .vacancy-entry:first-of-type { border:0; }
+  .vacancy-entry>summary { grid-template-columns:minmax(0,1fr) auto; gap:4px 8px; padding:10px 12px 10px 28px; }
+  .vacancy-entry>summary::before { left:10px; }
+  .vacancy-entry .job-identity { grid-column:1/-1; }
+  .vacancy-entry .job-date { grid-column:1/-1; }
+  .job-date small { display:inline; margin-left:4px; }
+  .vacancy-sheet { grid-template-columns:1fr; padding:14px; gap:12px; }
+  .job-queue table, .job-queue tbody { display:block; }
+  .job-queue thead { position:absolute; clip-path:inset(50%); width:1px; height:1px; overflow:hidden; }
+  .job-queue tr { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:4px 8px; padding:10px 12px; border-bottom:1px solid var(--line); }
+  .job-queue tr:last-child { border:0; }
+  .job-queue tbody tr td { padding:0; max-width:none; border:0; }
+  .job-queue .job-identity,.job-queue td:last-child { grid-column:1/-1; }
+}

@@ -3,6 +3,7 @@ import type { Row } from './workspace-sections';
 import { runStatusLabels, workspaceTime } from './workspace-format';
 
 const queues = [
+  {state: 'AwaitingHumanAction', title: 'Продолжить в браузере', hint: 'Форме нужно ваше участие'},
   {state: 'SubmissionUnknown', title: 'Проверить отправку', hint: 'Нет подтверждения площадки'},
   {state: 'Blocked', title: 'Разобрать остановку', hint: 'Подготовка остановлена'},
   {state: 'ReadyForReview', title: 'Проверить материалы', hint: 'Ожидает вашего решения'},
@@ -39,7 +40,7 @@ export class WorkspaceDashboard {
   });
   readonly runs = computed(() => {
     const workflows = new Map((this.records()['workflows'] ?? []).map(row => [row['id'], row['name']]));
-    return this.records()['workflow-runs']?.filter(run => run['candidateProfileId'] === this.profile())
+    return this.records()['workflow-runs']?.filter(run => run['candidateProfileId'] === this.profile() && !run['preparationOnly'])
       .sort((a,b) => String(b['createdAt']).localeCompare(String(a['createdAt'])))
       .slice(0, 4).map(run => ({
         row: run, name: workflows.get(run['workflowDefinitionId']) ?? 'Workflow', started: workspaceTime(run['createdAt'], true),

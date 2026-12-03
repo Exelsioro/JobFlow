@@ -47,6 +47,7 @@ public class JobFlowDb(DbContextOptions<JobFlowDb> options) : DbContext(options)
         b.Entity<WorkflowDefinition>().Property(x => x.EvaluationResultFilter).HasDefaultValue("all");
         b.Entity<WorkflowDefinition>().Property(x => x.Revision).IsConcurrencyToken();
         b.Entity<WorkflowRun>().HasOne<WorkflowDefinition>().WithMany().HasForeignKey(x => x.WorkflowDefinitionId).OnDelete(DeleteBehavior.Restrict);
+        b.Entity<ScheduledTask>().Property(x => x.RemovedAt).IsConcurrencyToken();
         b.Entity<ScheduledTask>().HasOne<WorkflowDefinition>().WithMany().HasForeignKey(x => x.WorkflowDefinitionId).OnDelete(DeleteBehavior.Restrict);
         b.Entity<ScheduledTask>().HasIndex(x => x.WorkflowDefinitionId).IsUnique().HasFilter("\"Kind\" = 'Workflow'");
         b.Entity<ScheduledTask>().HasIndex(x => new { x.CandidateProfileId, x.VacancyId }).IsUnique().HasFilter("\"Kind\" = 'PrepareApplication'");
@@ -63,6 +64,9 @@ public class JobFlowDb(DbContextOptions<JobFlowDb> options) : DbContext(options)
         b.Entity<FeedbackEvent>().HasOne<CandidateProfile>().WithMany().HasForeignKey(x=>x.CandidateProfileId).OnDelete(DeleteBehavior.Restrict);
         b.Entity<FeedbackEvent>().HasIndex(x=>new{x.IntegrationId,x.SourceEventId}).IsUnique();
         b.Entity<CandidateProfile>().HasOne<User>().WithMany().HasForeignKey(x => x.UserId).OnDelete(DeleteBehavior.Restrict);
+        b.Entity<ProfileAnswer>().HasOne<CandidateProfile>().WithMany().HasForeignKey(x => x.CandidateProfileId).OnDelete(DeleteBehavior.Cascade);
+        b.Entity<ProfileAnswer>().HasIndex(x => new { x.CandidateProfileId, x.QuestionKey }).IsUnique();
+        b.Entity<ProfileAnswer>().Property(x => x.Revision).IsConcurrencyToken();
         b.Entity<Resume>().HasOne<CandidateProfile>().WithMany().HasForeignKey(x => x.CandidateProfileId).OnDelete(DeleteBehavior.Restrict);
         b.Entity<ResumeVersion>().HasOne<Resume>().WithMany().HasForeignKey(x => x.ResumeId).OnDelete(DeleteBehavior.Restrict);
         b.Entity<ResumeVersion>().HasIndex(x => new { x.ResumeId, x.Version }).IsUnique();

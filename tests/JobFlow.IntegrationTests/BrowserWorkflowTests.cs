@@ -35,6 +35,60 @@ public class BrowserWorkflowTests
     }
 
     [Theory]
+    [InlineData("undated", 1)]
+    [InlineData("undated-inline", 1)]
+    [InlineData("undated-terms", 1)]
+    [InlineData("undated-terms-marketing", 0)]
+    [InlineData("undated-terms-disabled", 0)]
+    [InlineData("undated-wrong-role", 0)]
+    [InlineData("undated-fact-before-review", 1)]
+    [InlineData("undated-fact-after-review", 0)]
+    public async Task UndatedApprovedPostingNeedsMatchingApplicationForm(string scenario, int expectedSubmissions)
+    {
+        await using var f = await Fixture.CreateAsync(true, scenario: scenario);
+        f.Definition.VacancySource = "saved";
+        f.Definition.ApplicationStatusFilter = WorkflowDefinition.ApprovedStatusFilter;
+        f.Definition.CheckMail = false;
+        f.Definition.SubmitExternalApplications = true;
+        if (scenario is "undated-terms" or "undated-terms-marketing")
+            f.Definition.RulesJson = """{"acceptRequiredApplicationTerms":true}""";
+        f.Agent.FreshnessFault = "unknown";
+        var vacancy = new Vacancy { JobPlatformId = f.Platform.Id, ExternalId = "1", Title = "C# Engineer", Url = f.BaseUrl + "/jobs/1" };
+        var app = new JobApplication
+        {
+            VacancyId = vacancy.Id, CandidateProfileId = f.Definition.CandidateProfileId, CoverLetter = "Approved letter",
+            ResumeVersionId = f.Definition.ResumeVersionId, State = ApplicationState.ReadyToSubmit
+        };
+        f.Db.AddRange(vacancy, app);
+        if (scenario.StartsWith("undated-fact-"))
+        {
+            var candidate = await f.Db.Profiles.SingleAsync();
+            var source = await f.Db.ResumeVersions.SingleAsync();
+            var version = new ResumeVersion { ResumeId = source.ResumeId, Version = 2, Origin = "AgentGenerated",
+                SourceResumeVersionId = source.Id, VacancyId = vacancy.Id, StorageKey = "approved.pdf",
+                DossierHash = ResumeAgentService.Hash(ResumeAgentService.Dossier(candidate) + "\nSource resume:\n" + source.ExtractedText) };
+            File.Copy(ResumeAgentService.PathFor(source), ResumeAgentService.PathFor(version));
+            version.Sha256 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(await File.ReadAllBytesAsync(ResumeAgentService.PathFor(version))));
+            app.ResumeVersionId = version.Id;
+            var review = version.CreatedAt.AddMinutes(2);
+            f.Db.AddRange(version, new AuditEvent { EntityId = app.Id, Action = "StateChanged", Details = "ReadyForReview -> ReadyToSubmit", CreatedAt = review },
+                new ProfileAnswer { CandidateProfileId = candidate.Id, Question = "Experience?", QuestionKey = "experience", Answer = "Seven years",
+                    CreatedAt = review.AddMinutes(scenario.EndsWith("before-review") ? -1 : 1) });
+        }
+        await f.Db.SaveChangesAsync();
+        var result = await new JobSearchWorkflow(f.Db, f.Agent, f.Driver, monitorWithinSearch: false).RunAsync(f.Definition.Id, default);
+        Assert.True(result.Submitted == expectedSubmissions, result.Error + " " + result.AttentionDetails);
+        Assert.Equal(expectedSubmissions, f.Submissions);
+        // The inline fixture preloads its hidden markup on both the freshness read and the probe.
+        // No third load is allowed when filling/sending on that verified page.
+        if (expectedSubmissions > 0) Assert.Equal(scenario == "undated-inline" ? 2 : 1, f.ApplicationFormLoads);
+        Assert.Equal(expectedSubmissions, await f.Db.Set<ApplicationAttempt>().CountAsync());
+        Assert.Null(vacancy.PublishedAt);
+        if (scenario.StartsWith("undated-terms"))
+            Assert.Equal(expectedSubmissions, await f.Db.Audit.CountAsync(x => x.Action == "RequiredApplicationTermsAccepted"));
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task ScreenshotFallbackRecoversStaleTargetOrAnActionWithoutProgress(bool noProgress)
@@ -110,6 +164,57 @@ public class BrowserWorkflowTests
         Assert.Equal(0, f.Submissions);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SearchSkipsProcessedPostBeforeModelNavigationAndRetainsRetryableVacancy(bool routed)
+    {
+        await using var f = await Fixture.CreateAsync(true, scenario: "multiple");
+        f.Definition.MaxVacanciesPerPlatform = 1;
+        var profile = await f.Db.Profiles.SingleAsync();
+        var completed = new Vacancy { JobPlatformId = f.Platform.Id, ExternalId = "legacy-id",
+            Title = "Already reviewed", Url = f.BaseUrl + "/jobs/1?utm_source=old" };
+        var retryable = new Vacancy { JobPlatformId = f.Platform.Id, ExternalId = "2",
+            Title = "Second C# Engineer", Url = f.BaseUrl + "/jobs/2" };
+        f.Db.AddRange(completed, retryable);
+        var first = new JobApplication { CandidateProfileId = profile.Id, WorkflowDefinitionId = f.Definition.Id,
+            VacancyId = completed.Id, ResumeVersionId = f.Definition.ResumeVersionId, State = ApplicationState.ReadyForReview };
+        f.Db.Add(first);
+        if (routed)
+        {
+            var referral = new ExternalApplicationDraft(first.Id, f.Browser.Id, completed.Url, retryable.Url, false,
+                "", [], "", 0, "", DateTime.UtcNow) { Outcome = "Routed", RoutedPlatform = f.Platform.Name };
+            f.Db.Audit.Add(new AuditEvent { EntityId = first.Id, Action = ExternalApplicationDraft.AuditAction,
+                Details = JsonSerializer.Serialize(referral) });
+        }
+        else
+        {
+            f.Db.Add(new JobApplication { CandidateProfileId = profile.Id, WorkflowDefinitionId = f.Definition.Id,
+                VacancyId = retryable.Id, ResumeVersionId = f.Definition.ResumeVersionId, State = ApplicationState.Blocked });
+        }
+        await f.Db.SaveChangesAsync();
+        var decisions = 0;
+        f.Agent.BrowserOverride = root =>
+        {
+            decisions++;
+            var hrefs = root.GetProperty("page").GetProperty("controls").EnumerateArray()
+                .Select(control => control.GetProperty("href").GetString()).ToArray();
+            Assert.DoesNotContain(f.BaseUrl + "/jobs/1", hrefs);
+            Assert.Contains(retryable.Url, hrefs);
+            Assert.Equal(1, root.GetProperty("task").GetProperty("knownProcessed").GetInt32());
+            return FixtureAgent.Action("finish", vacancies:
+            [
+                new { title = "Should not overwrite", employer = "Synthetic", url = f.BaseUrl + "/jobs/1", description = "old" },
+                new { title = retryable.Title, employer = "Synthetic", url = retryable.Url, description = "C#" }
+            ]);
+        };
+        var found = await f.Driver.DiscoverAsync(f.Definition, f.Platform, profile, default);
+        Assert.Equal(1, decisions);
+        Assert.Equal(retryable.Id, Assert.Single(found).Id);
+        Assert.Equal("Already reviewed", completed.Title);
+        Assert.Single(await f.Db.Audit.Where(e => e.Action == "Browser/search/ProcessedPostingsSkipped").ToListAsync());
+    }
+
     [Fact]
     public async Task PerWorkflowDiscoveryLimitControlsHowManyObservedLinksAreSaved()
     {
@@ -129,6 +234,20 @@ public class BrowserWorkflowTests
     }
 
     [Fact]
+    public async Task FactualAnswerDoesNotAuthorizeConsentOnAnApplicationForm()
+    {
+        await using var f = await Fixture.CreateAsync(true, scenario: "consent-required");
+        var fact = new ProfileAnswer { CandidateProfileId = f.Definition.CandidateProfileId };
+        ProfileAnswers.SetFact(fact, "Есть ли опыт C#?", "Да, семь лет разработки.");
+        f.Db.Add(fact);
+        await f.Db.SaveChangesAsync();
+        await new JobSearchWorkflow(f.Db, f.Agent, f.Driver, monitorWithinSearch: false).RunAsync(f.Definition.Id, default);
+        Assert.Equal(0, f.Submissions);
+        Assert.Empty(await f.Db.Set<ApplicationAttempt>().ToListAsync());
+        Assert.Contains(await f.Db.Audit.ToListAsync(), x => x.Details.Contains("личного решения кандидата"));
+    }
+
+    [Fact]
     public async Task CancellationClosesBrowserAndNextWorkflowReopensTheSameAuthenticatedProfile()
     {
         await using var f = await Fixture.CreateAsync(true);
@@ -143,6 +262,21 @@ public class BrowserWorkflowTests
         Assert.Equal("Succeeded", next.Status);
         Assert.Equal(1, f.Submissions);
         Assert.False(f.Sessions.IsBusy(f.Browser.Id));
+    }
+
+    [Fact]
+    public async Task ClearPostingDateAndEnabledHeaderApplyAreCheckedWithoutModel()
+    {
+        await using var f = await Fixture.CreateAsync(true, scenario: "local-freshness");
+        var vacancy = new Vacancy { JobPlatformId = f.Platform.Id, ExternalId = "1", Title = "C# Engineer", Url = f.BaseUrl + "/jobs/1" };
+        await f.Driver.ReadVacancyAsync(f.Definition, f.Platform, vacancy, default);
+        await f.Db.SaveChangesAsync();
+        Assert.Equal("Open", vacancy.Availability);
+        Assert.NotNull(vacancy.PublishedAt);
+        var entry = Assert.Single(await f.Db.Audit.Where(x => x.Action == "VacancyFreshnessChecked").ToListAsync());
+        Assert.Contains("\"method\":\"page\"", entry.Details);
+        Assert.Contains("\"executionId\":null", entry.Details);
+        Assert.Equal(0, f.Submissions);
     }
 
     [Fact]
@@ -244,6 +378,80 @@ public class BrowserWorkflowTests
         await new JobSearchWorkflow(f.Db, f.Agent, f.Driver, monitorWithinSearch: false).RunAsync(f.Definition.Id, default);
         Assert.Single(await f.Db.Set<Notification>().Where(x => x.Kind == "Attention").ToListAsync());
         Assert.Contains("Conflicting publication dates", notification.Message);
+    }
+
+    [Fact]
+    public async Task EmptyLocalSearchRechecksPermittedScopeOnceWithoutInventingResults()
+    {
+        await using var f = await Fixture.CreateAsync(true);
+        var candidate = await f.Db.Profiles.SingleAsync();
+        candidate.Geography = "Local or remote";
+        var calls = 0;
+        f.Agent.BrowserOverride = input =>
+        {
+            if (++calls == 2)
+            {
+                var previous = input.GetProperty("memory").GetProperty("recentActions")[0];
+                Assert.Equal("ReviewScope", previous.GetProperty("outcome").GetString());
+                Assert.Contains("Keep explicit platform filters", previous.GetProperty("error").GetString());
+            }
+            return FixtureAgent.Action("finish", reason: "No matches within the allowed scope.");
+        };
+        Assert.Empty(await f.Driver.DiscoverAsync(f.Definition, f.Platform, candidate, default));
+        Assert.Equal(2, calls);
+        Assert.Single(await f.Db.Audit.Where(x => x.Action == "Browser/search/EmptyScopeReview").ToListAsync());
+    }
+
+    [Fact]
+    public async Task SearchRetainsVerifiedItemsAndRepairsAMixedBatchFromAnEarlierPage()
+    {
+        await using var f = await Fixture.CreateAsync(true, scenario: "multiple");
+        var step = 0;
+        f.Agent.BrowserOverride = root =>
+        {
+            var first = new { title = "First job", employer = "Synthetic", url = f.BaseUrl + "/jobs/1", description = "C#" };
+            var second = first with { title = "Second job", url = f.BaseUrl + "/jobs/2" };
+            switch (++step)
+            {
+                case 1: return FixtureAgent.Action("navigate", url: first.url);
+                case 2: return FixtureAgent.Action("finish", vacancies: [second, first with { url = f.BaseUrl + "/invented" }]);
+                default:
+                    Assert.Contains("Unverified URL", root.GetProperty("memory").GetRawText());
+                    return FixtureAgent.Action("finish", vacancies: [first]);
+            }
+        };
+        var found = await f.Driver.DiscoverAsync(f.Definition, f.Platform, await f.Db.Profiles.SingleAsync(), default);
+        Assert.Equal(2, found.Count);
+        Assert.DoesNotContain(found, vacancy => vacancy.Url.EndsWith("/invented"));
+        Assert.Single(await f.Db.Audit.Where(x => x.Action == "Browser/search/CollectionRejected").ToListAsync());
+    }
+
+    [Fact]
+    public async Task StaleScreenshotReturnsControlToSemanticSearchEvenAtVisualLimit()
+    {
+        await using var f = await Fixture.CreateAsync(true, scenario: "visual", options: new() { VisualRecoveryLimit = 1 });
+        f.Agent.BrowserOverride = root => root.GetProperty("page").GetProperty("text").GetString()!.Contains("Updated results")
+            ? FixtureAgent.Action("finish") : FixtureAgent.Action("click", "missing-target");
+        f.Agent.VisualOverride = async _ =>
+        {
+            var page = f.Context.Pages.Single(x => x.Url.Contains("/search"));
+            await page.Locator("h1").EvaluateAsync("el => el.textContent='Updated results'");
+            return Visual("click", 150, 170);
+        };
+        Assert.Empty(await f.Driver.DiscoverAsync(f.Definition, f.Platform, await f.Db.Profiles.SingleAsync(), default));
+        Assert.Single(await f.Db.Audit.Where(x => x.Action == "Browser/search/VisualRecoveryFailed").ToListAsync());
+        Assert.Equal(0, f.SearchPosts);
+    }
+
+    [Fact]
+    public async Task AccountRestrictedVacancyIsSkippedWithoutInventingPublicationEvidence()
+    {
+        await using var f = await Fixture.CreateAsync(true, scenario: "restricted");
+        var vacancy = new Vacancy { Url = f.BaseUrl + "/jobs/1" };
+        var error = await Assert.ThrowsAsync<VacancyUnavailableException>(() => f.Driver.ReadVacancyAsync(f.Definition, f.Platform, vacancy, default));
+        Assert.Equal("access-restricted", error.Code);
+        Assert.NotEqual("Closed", vacancy.Availability);
+        Assert.Empty(f.Agent.Requests);
     }
 
     [Fact]
@@ -580,10 +788,13 @@ public class BrowserWorkflowTests
         Assert.False(f.Sessions.IsAutomating(f.Browser.Id));
     }
 
-    [Fact]
-    public async Task ApprovedOneClickApplicationUsesTheRecordedSubmitAction()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ApprovedOneClickApplicationUsesTheRecordedSubmitAction(bool missingDate)
     {
-        await using var f = await Fixture.CreateAsync(true, scenario: "one-click");
+        await using var f = await Fixture.CreateAsync(true, scenario: missingDate ? "undated-one-click" : "one-click");
+        if (missingDate) f.Agent.FreshnessFault = "unknown";
         f.Definition.VacancySource = "saved";
         f.Definition.ApplicationStatusFilter = WorkflowDefinition.ApprovedStatusFilter;
         f.Definition.CheckMail = false;
@@ -608,10 +819,85 @@ public class BrowserWorkflowTests
         };
 
         var result = await new JobSearchWorkflow(f.Db, f.Agent, f.Driver, monitorWithinSearch: false).RunAsync(f.Definition.Id, default);
+        if (missingDate)
+        {
+            Assert.Equal(0, f.Submissions);
+            Assert.Empty(await f.Db.Set<ApplicationAttempt>().ToListAsync());
+            Assert.Contains("форма", result.AttentionDetails);
+            return;
+        }
         Assert.Equal(1, result.Submitted);
         Assert.Equal(1, f.Submissions);
         Assert.True(f.PendingWasDurable);
         Assert.Equal("Confirmed", (await f.Db.Set<ApplicationAttempt>().SingleAsync()).Outcome);
+    }
+
+    [Fact]
+    public async Task VisibleHumanChallengePausesWithoutAnAttemptAndKeepsTheTab()
+    {
+        await using var f = await Fixture.CreateAsync(true, scenario: "human-challenge");
+        await new JobSearchWorkflow(f.Db, f.Agent, f.Driver, monitorWithinSearch: false).RunAsync(f.Definition.Id, default);
+        var row = await f.Db.Applications.SingleAsync();
+        var checkpoint = Assert.IsType<HumanActionCheckpoint>(await HumanActionCheckpoint.CurrentAsync(f.Db, row, default));
+        Assert.Contains("CAPTCHA", checkpoint.Reason);
+        Assert.Equal(0, f.Submissions);
+        await using (var otherRun = await f.Driver.BeginRunAsync(f.Definition, default))
+        {
+            // Interaction by checkpoint addresses only the saved page, even when the same profile is busy.
+            await f.Driver.OnHumanTabAsync(row.Id, checkpoint.Token, async page =>
+            {
+                await page.GetByRole(AriaRole.Button, new() { Name = "Complete fixture check" }).ClickAsync();
+                return true;
+            }, default);
+        }
+        await f.Driver.ContinueHumanActionAsync(row.Id, checkpoint.Token, default);
+        Assert.Equal(ApplicationState.Submitted, row.State);
+        Assert.Equal(1, f.Submissions);
+    }
+
+    [Fact]
+    public async Task HumanHandoffResumesTheOriginalFormOnlyOnce()
+    {
+        await using var f = await Fixture.CreateAsync(true, scenario: "consent-required");
+        var workflow = new JobSearchWorkflow(f.Db, f.Agent, f.Driver, monitorWithinSearch: false);
+        await workflow.RunAsync(f.Definition.Id, default);
+        var row = await f.Db.Applications.SingleAsync();
+        Assert.Equal(ApplicationState.AwaitingHumanAction, row.State);
+        var checkpoint = Assert.IsType<HumanActionCheckpoint>(await HumanActionCheckpoint.CurrentAsync(f.Db, row, default));
+        Assert.False(checkpoint.Attempted);
+        Assert.True(checkpoint.PdfAttached);
+        Assert.False(f.Sessions.IsAutomating(f.Browser.Id));
+        Assert.Equal(0, f.Submissions);
+        var page = f.Sessions.GetDraftPage(row.Id);
+        await workflow.RunAsync(f.Definition.Id, default);
+        Assert.Same(page, f.Sessions.GetDraftPage(row.Id));
+        Assert.Single(await f.Db.Set<Notification>().Where(x => x.Kind == "HumanAction").ToArrayAsync());
+        var loads = f.ApplicationFormLoads;
+        await page.Locator("input[name=screening]").CheckAsync(); // Human input on our fixture, not a real site.
+        await f.Driver.ContinueHumanActionAsync(row.Id, checkpoint.Token, default);
+        Assert.Equal(ApplicationState.Submitted, row.State);
+        Assert.Equal(loads, f.ApplicationFormLoads);
+        Assert.Equal(1, f.Submissions);
+        Assert.True(f.PendingWasDurable);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => f.Driver.ContinueHumanActionAsync(row.Id, checkpoint.Token, default));
+        Assert.Equal(1, f.Submissions);
+    }
+
+    [Fact]
+    public async Task UnknownHandoffCanReadALateReceiptButCannotSendAgain()
+    {
+        await using var f = await Fixture.CreateAsync(false);
+        await new JobSearchWorkflow(f.Db, f.Agent, f.Driver, monitorWithinSearch: false).RunAsync(f.Definition.Id, default);
+        var row = await f.Db.Applications.SingleAsync();
+        var checkpoint = Assert.IsType<HumanActionCheckpoint>(await HumanActionCheckpoint.CurrentAsync(f.Db, row, default));
+        Assert.True(checkpoint.Attempted);
+        await f.Driver.ContinueHumanActionAsync(row.Id, checkpoint.Token, default);
+        Assert.Equal(ApplicationState.SubmissionUnknown, row.State);
+        await f.Sessions.GetDraftPage(row.Id).Locator("h1").EvaluateAsync("el => el.textContent='Application received'");
+        await f.Driver.ContinueHumanActionAsync(row.Id, checkpoint.Token, default);
+        Assert.Equal(ApplicationState.Submitted, row.State);
+        Assert.Equal("Confirmed", (await f.Db.Set<ApplicationAttempt>().SingleAsync()).Outcome);
+        Assert.Equal(1, f.Submissions);
     }
 
     [Fact]
@@ -934,6 +1220,7 @@ public class BrowserWorkflowTests
         public string SentLetter { get; private set; } = "";
         public IBrowserContext Context { get; private set; } = null!;
         public int SearchPageLoads { get; private set; }
+        public int ApplicationFormLoads { get; private set; }
         public Action? SearchRequested { get; set; }
         public int FilterReads { get; private set; }
 
@@ -1009,15 +1296,20 @@ public class BrowserWorkflowTests
                 Assert.Contains("C#", (await request.ReadFormAsync())["query"].ToString());
                 return Results.Content("<h1>Search results</h1><a href='/jobs/1'>C# Engineer</a>", "text/html");
             }).DisableAntiforgery();
-            f.server.MapGet("/jobs/1", (HttpRequest request) => Results.Content(LoggedIn(request) ?
+            f.server.MapGet("/jobs/1", (HttpRequest request) => Results.Content(scenario == "restricted" ?
+                "<meta charset='utf-8'><h1>Вам недоступна эта вакансия.</h1><p>Войдите как пользователь, у которого есть доступ на просмотр.</p>" : LoggedIn(request) ?
                 "<h1>C# Engineer</h1>" + (scenario == "conflicting-dates" ?
                     $"<p>Published {DateTime.UtcNow.AddDays(-2):yyyy-MM-dd}</p><script type='application/ld+json'>{{\"@type\":\"JobPosting\",\"datePosted\":\"{DateTime.UtcNow.AddDays(-1):O}\"}}</script>" :
-                    scenario == "metadata-date" ? $"<script type='application/ld+json'>{{\"@type\":\"JobPosting\",\"datePosted\":\"{DateTime.UtcNow.AddDays(-1):yyyy-MM-ddTHH:mm:ss.ffffff}\"}}</script>" : "<p>Published today</p>") +
+                    scenario == "metadata-date" ? $"<script type='application/ld+json'>{{\"@type\":\"JobPosting\",\"datePosted\":\"{DateTime.UtcNow.AddDays(-1):yyyy-MM-ddTHH:mm:ss.ffffff}\"}}</script>" : scenario.StartsWith("undated") ? "" : "<p>Published today</p>") +
                     (scenario == "closed" ? "<p>No longer accepting applications</p>" : "") +
                 "<p>Full requirement: C# and SQL development. Work on the synthetic team's application.</p>" +
-                    (scenario == "one-click"
+                    (scenario == "local-freshness" ? "<a data-qa='vacancy-response-link-top' href='/apply/1'>Apply now</a>" :
+                        scenario is "one-click" or "undated-one-click"
                         ? "<button type='button' onclick=\"fetch('/submit-one-click',{method:'POST'}).then(r=>r.text()).then(t=>document.body.textContent=t)\">Candidatar-me</button>"
-                        : "<a href='/apply/1'>Apply for this role</a>") : "<h1>Sign in required</h1>", "text/html"));
+                        : scenario == "undated-inline" ? """
+                            <div><section hidden id='panel'></section><button aria-controls='panel' onclick='panel.hidden=false'>Apply for this role</button></div>
+                            <script>fetch('/apply/1').then(r=>r.text()).then(html=>panel.innerHTML=html)</script>
+                            """ : "<a href='/apply/1'>Apply for this role</a>") : "<h1>Sign in required</h1>", "text/html"));
             f.server.MapPost("/submit-one-click", async (HttpRequest request) =>
             {
                 Assert.True(LoggedIn(request));
@@ -1026,15 +1318,21 @@ public class BrowserWorkflowTests
                 f.PendingWasDurable = await auditDb.Set<ApplicationAttempt>().AnyAsync(x => x.Outcome == "Pending");
                 return Results.Text("Application submitted. Reference ONE-CLICK-FIXTURE.");
             });
-            f.server.MapGet("/apply/1", () => Results.Content("""
-                <h1>Apply to C# Engineer</h1><form action='/submit/1' method='post' enctype='multipart/form-data'>
+            f.server.MapGet("/apply/1", () =>
+            {
+                f.ApplicationFormLoads++;
+                return Results.Content($"""
+                <h1>Apply to {(scenario == "undated-wrong-role" ? "Accountant" : "C# Engineer")}</h1><form action='/submit/1' method='post' enctype='multipart/form-data'>
                 <label>Full name<input name='fullName' autocomplete='name' required></label>
                 <label>Email<input name='email' type='email' required></label>
                 <label>Cover letter<textarea name='letter' required></textarea></label>
-                <label>Resume<input name='resume' type='file' accept='.pdf' required></label>
-                <label>Application data consent<input name='consent' type='checkbox' required></label>
+                {(scenario == "human-challenge" ? "<div data-qa='captcha'><button type='button' onclick='this.parentNode.remove()'>Complete fixture check</button></div>" : "")}
+                {(scenario == "undated-terms" ? "<label>I want to attach my CV<input type='checkbox' onchange='document.getElementById(\"cv-input\").disabled=!this.checked'></label>" : "")}
+                <label>Resume<input id='cv-input' name='resume' type='file' accept='.pdf' required {(scenario == "undated-terms" ? "disabled hidden" : "")}></label>
+                <label>{(scenario.StartsWith("undated-terms") ? "I have read and accepted the Terms &amp; Conditions and Privacy Notice" + (scenario.EndsWith("marketing") ? " and agree to receive marketing" : "") : scenario == "consent-required" ? "Application data consent" : "Experience with C#")}<input name='screening' type='checkbox' required></label>
                 <button type='submit'>Send application</button></form>
-                """, "text/html"));
+                """, "text/html");
+            });
             f.server.MapPost("/submit/1", async (HttpRequest request) =>
             {
                 Assert.True(LoggedIn(request));

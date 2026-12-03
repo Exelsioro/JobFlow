@@ -9,19 +9,31 @@ public sealed class CoverLetterService(JobFlowDb db, IAgentExecutor agents)
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
-    public async Task<string> PrepareAsync(Guid writer, CandidateProfile candidate, Vacancy vacancy,
-        EvaluationResult evaluation, WorkflowDefinition workflow, CancellationToken ct)
+    internal async Task<string> RussianNameAsync(Guid profileId, CancellationToken ct)
     {
-        var factCatalog = LetterEvidence.Facts(candidate);
-        string[] issues = [];
+        var key = ProfileAnswers.Key(CoverLetterName.RussianNameQuestion);
+        return await db.Set<ProfileAnswer>().AsNoTracking()
+            .Where(row => row.CandidateProfileId == profileId && row.QuestionKey == key)
+            .Select(row => row.Answer).SingleOrDefaultAsync(ct) ?? "";
+    }
+
+    public async Task<string> PrepareAsync(Guid writer, CandidateProfile candidate, Vacancy vacancy,
+        EvaluationResult evaluation, WorkflowDefinition workflow, CancellationToken ct, string? previousReview = null)
+    {
+        var russianName = await RussianNameAsync(candidate.Id, ct);
+        var factCatalog = LetterEvidence.Facts(candidate, russianName);
+        string[] issues = previousReview == null ? [] : [previousReview];
+        LetterDraft? previousDraft = null;
         for (var attempt = 0; attempt < 2; attempt++)
         {
             var response = await agents.ExecuteAsync(new(writer,
                 JsonSerializer.Serialize(new { candidate, factCatalog, facts = factCatalog.Select(x => x.Text), vacancy, evaluation,
-                    workflow.Instructions, workflow.FreshnessDays, correctionIssues = issues }, Json),
+                    russianCoverLetterName = russianName, workflow.Instructions, workflow.FreshnessDays, correctionIssues = issues, previousDraft }, Json),
                 "Draft a vacancy-specific cover letter exclusively from the supplied factCatalog. Return citations with factId and an exact nonempty quote from that fact; a quote may be a substring, preserving its meaning and negation. " +
                 "This operation's citations schema replaces older usedFacts instructions. Do not add qualifications, tenure, availability or experience. Unresolved requirements are questions, never candidate claims. " +
-                "If correctionIssues are supplied, produce a corrected draft without repeating those issues.", AgentTemplates.LetterSchema), ct);
+                "Copy personal, employer and product names exactly as spelled in factCatalog; do not transliterate names or change an employer into a product. " +
+                "If russianCoverLetterName is supplied, use it for the candidate's name throughout a Russian letter, including the signature. In an English letter use candidate.name. Both are verified names of the same person. Do not alter evidence quotes. " +
+                "If correctionIssues are supplied, edit the affected wording in previousDraft, preserving its supported statements and citations. Copy the exact supported name or omit the phrase when its meaning or attribution is uncertain. The previous draft is not evidence.", AgentTemplates.LetterSchema), ct);
             await RetainOutputAsync(db, response, ct);
             LetterDraft? draft = null;
             try
@@ -29,17 +41,23 @@ public sealed class CoverLetterService(JobFlowDb db, IAgentExecutor agents)
                 using var doc = JsonDocument.Parse(response.Output);
                 if (!global::Json.Schema.JsonSchema.FromText(AgentTemplates.LetterSchema).Evaluate(doc.RootElement).IsValid)
                     issues = ["Cover letter output does not match the citations schema."];
-                else { draft = JsonSerializer.Deserialize<LetterDraft>(response.Output, Json)!; issues = LetterEvidence.Validate(draft, factCatalog); }
+                else
+                {
+                    draft = JsonSerializer.Deserialize<LetterDraft>(response.Output, Json)!;
+                    draft = draft with { Letter = CoverLetterName.Localize(draft.Letter, candidate.Name, russianName) };
+                    issues = LetterEvidence.Validate(draft, factCatalog);
+                }
             }
             catch (JsonException) { issues = ["Cover letter output is not valid JSON."]; }
             if (issues.Length == 0 && draft != null)
             {
                 var check = await agents.ExecuteAsync(new(writer,
-                    JsonSerializer.Serialize(new { letter = draft.Letter, draft.Citations, factCatalog, candidate }, Json),
+                    JsonSerializer.Serialize(new { letter = draft.Letter, draft.Citations, factCatalog, candidate, previousReview }, Json),
                     "Independently verify every factual candidate claim in the entire letter against factCatalog. Do not draft a letter for this operation; follow the verification schema. " +
                     "Valid citations alone are not proof: detect uncited or exaggerated claims, altered negations, invented skills, employers, tenure, proficiency, availability and achievements. " +
                     "Questions, aspirations, explicit unknowns and statements about the vacancy are not claims of candidate experience and MUST NOT appear in issues or unsupportedClaims. " +
                     "Do not flag an unresolved requirement merely because the letter asks about it. 7+ and at least seven are equivalent; use exact source wording for boundary-sensitive tenure. " +
+                    "If previousReview is supplied, recheck the relevant disputed wording against the catalog; ignore issues no longer present or confined to a different document. Prior reviews are not factual evidence. " +
                     "supported may be true only when all factual claims are supported. issues and unsupportedClaims must contain only concrete unsupported factual assertions, never general review reminders. " + ApplicationClarifications.EvidenceGuidance, AgentTemplates.LetterVerificationSchema), ct);
                 await RetainOutputAsync(db, check, ct);
                 try
@@ -61,6 +79,7 @@ public sealed class CoverLetterService(JobFlowDb db, IAgentExecutor agents)
                     response.ExecutionId, isValid = issues.Length == 0, issues }, Json) });
             await db.SaveChangesAsync(ct);
             if (issues.Length == 0) return draft!.Letter;
+            previousDraft = draft;
         }
         throw new HumanReviewRequiredException("Нужно проверить факты в письме после исправления: " + string.Join("; ", issues)[..Math.Min(1400, string.Join("; ", issues).Length)]);
     }
