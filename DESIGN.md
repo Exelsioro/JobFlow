@@ -2,21 +2,21 @@
 name: JobFlow
 description: Local job-search workspace with profile-scoped records and explicit action states.
 colors:
-  primary: "#225e47"
-  primary-hover: "#164932"
-  canvas: "#f5f5f0"
-  surface: "#ffffff"
-  ink: "#172923"
-  muted: "#52645b"
-  line: "#d3dcd4"
-  navigation: "#173c32"
-  navigation-active: "#d6edbe"
-  overview: "#ffffff"
-  danger: "#9d2929"
-  error-bg: "#fbe8e5"
-  error-text: "#812525"
-  success-bg: "#e3efdf"
-  success-text: "#214c31"
+  primary: "#79374e"
+  primary-hover: "#60263d"
+  canvas: "#f4ede2"
+  surface: "#fffbf5"
+  ink: "#2b2430"
+  muted: "#65585f"
+  line: "#e2d5ce"
+  navigation: "#282431"
+  navigation-active: "#f4c394"
+  overview: "#fffbf5"
+  danger: "#982e36"
+  error-bg: "#f9e3e3"
+  error-text: "#8a2930"
+  success-bg: "#e6eaf7"
+  success-text: "#353f71"
 typography:
   body:
     fontFamily: '"Segoe UI", sans-serif'
@@ -80,7 +80,7 @@ components:
 
 **Creative North Star: "Local workbench"**
 
-Operate mode: readable records, inline editing and explicit feedback. The interface uses a quiet green and neutral palette for a daytime desktop workspace, adapting the same controls to mobile web. This records the implemented design, not a claim that the complete product is finished.
+Operate mode: readable records, inline editing and explicit feedback. An editorial palette pairs warm paper with plum actions and an aubergine-ink sidebar, with a matching dark theme. This records the implemented design, not a claim that the complete product is finished.
 
 **Key Characteristics:**
 
@@ -90,7 +90,7 @@ Operate mode: readable records, inline editing and explicit feedback. The interf
 
 ## Colors
 
-Primary green identifies actions and selected navigation. A dark forest-green sidebar separates navigation from the light canvas and white work surfaces. Ink and muted text carry hierarchy without depending on color alone.
+Plum identifies primary actions and links. An aubergine-ink sidebar with an apricot selection separates navigation from ivory work surfaces. Indigo confirms success, amber signals pending work or a warning, and brick red signals errors. Ink and muted text carry hierarchy without depending on color alone.
 
 **The Status Truth Rule.** Success styling confirms the operation actually completed; queued work must remain described as queued. Unsupported features are labelled explicitly.
 
@@ -118,15 +118,15 @@ Controls use modest corners, tables and empty states use a slightly larger radiu
 
 ### Buttons
 
-Primary buttons use green with white text; secondary buttons use a white surface and outline; row actions use transparent backgrounds. Standard actions have a 44px minimum height. Navigation items use the same 44px minimum. Disabled buttons reduce opacity and use a non-interactive cursor. Hover changes the background; reduced-motion users receive no authored transition.
+Primary buttons use plum with ivory text; secondary buttons use a paper surface and outline; row actions use transparent backgrounds. Standard actions have a 44px minimum height. Navigation items use the same 44px minimum. Disabled buttons reduce opacity and use a non-interactive cursor. Hover changes the background; reduced-motion users receive no authored transition.
 
 ### Inputs
 
-Native inputs, selects and textareas use white surfaces, a muted green-gray border and persistent labels. Inputs have a 44px minimum height. Textareas resize vertically. Checkboxes use the primary accent.
+Native inputs, selects and textareas use paper surfaces, a muted mauve-gray border and persistent labels. Inputs have a 44px minimum height. Textareas resize vertically. Checkboxes use the primary accent.
 
 ### Navigation
 
-Desktop navigation keeps Overview, Vacancies, Applications and Notifications visible, followed by five collapsible groups: Profile and resumes, Vacancy search, Applications and replies, Services and connections, and History and logs. Group headings use chevrons and explicit expanded states; child items are indented. The selected page receives a green tint and heavier type. Its group opens when navigating directly to a page, and expanded groups are remembered in the browser. Mobile uses a Menu button above the same hierarchy. The working-profile selector sits above the content.
+Desktop navigation keeps Overview, Vacancies, Applications and Notifications visible, followed by five collapsible groups: Profile and resumes, Vacancy search, Applications and replies, Services and connections, and History and logs. Group headings use chevrons and explicit expanded states; child items are indented. The selected page receives an apricot fill and heavier type. Its group opens when navigating directly to a page, and expanded groups are remembered in the browser. Mobile uses a Menu button above the same hierarchy. The working-profile selector sits above the content.
 
 ### Tables and forms
 

@@ -50,5 +50,5 @@
       <label>Повторы после ошибки<input name="maxRetries" type="number" required min="0" max="5" [(ngModel)]="task['maxRetries']"><small>От 0 до 5. При 0 повторов не будет.</small></label>
     </div>
   </fieldset>
-  <div class="buttons"><button type="submit" class="primary" [disabled]="!valid(form.valid)">Сохранить</button><button type="button" class="secondary" (click)="cancelled.emit()">Отмена</button></div>
+  <div class="buttons"><button type="submit" class="primary" [disabled]="!valid(form.valid)">{{busy?'Сохранение…':'Сохранить'}}</button><button type="button" class="secondary" [disabled]="busy" (click)="cancelled.emit()">Отмена</button></div>
 </form>

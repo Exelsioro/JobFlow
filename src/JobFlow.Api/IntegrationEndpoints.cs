@@ -14,10 +14,18 @@ public static class IntegrationEndpoints
         });
         app.MapGet("/api/google/oauth/callback", async (string? state, string? code, GoogleOAuth oauth, CancellationToken ct) =>
         {
-            if (string.IsNullOrEmpty(state)) throw new ArgumentException("Missing Google OAuth state.");
+            const string failed = "/#integrations?google=failed";
+            if (string.IsNullOrEmpty(state)) return Results.Redirect(failed);
             using var http = PlatformDiscovery.CreateClient();
-            await oauth.CompleteAsync(state, code, http, ct);
-            return Results.Redirect("/#integrations");
+            try
+            {
+                var integrationId = await oauth.CompleteAsync(state, code, http, ct);
+                return Results.Redirect($"/#integrations?google=connected&source={integrationId:D}");
+            }
+            catch (Exception error) when (error is ArgumentException or InvalidOperationException or HttpRequestException)
+            {
+                return Results.Redirect(failed);
+            }
         });
         app.MapPost("/api/integrations/{id:guid}/sheets/preview", async (Guid id, SheetTarget input, SheetsWriteBack writer, CancellationToken ct) =>
             Results.Ok(await writer.PreviewAsync(id, input.Tab, ct,

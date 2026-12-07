@@ -43,4 +43,5 @@
   <div class="tool-links"><a href="#resumes">Резюме и версии</a><a href="#providers">AI-провайдер</a><a href="#tasks">Фоновые задания</a></div>
   <p>Проверить браузер на тестовой форме без отправки работодателю.</p>
   <button class="secondary" [disabled]="busy()" (click)="testBrowser.emit()">Проверить браузер</button>
+  <ng-content />
 </details>

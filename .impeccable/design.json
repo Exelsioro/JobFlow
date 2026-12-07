@@ -6,15 +6,15 @@
     "colorMeta": {
       "primary": {
         "role": "primary",
-        "displayName": "Workbench green"
+        "displayName": "Dried plum"
       },
       "canvas": {
         "role": "neutral",
-        "displayName": "Warm pale canvas"
+        "displayName": "Warm paper"
       },
       "ink": {
         "role": "neutral",
-        "displayName": "Deep green ink"
+        "displayName": "Aubergine ink"
       }
     },
     "typographyMeta": {
@@ -46,13 +46,13 @@
       }
     ],
     "focus": {
-      "outline": "3px solid #b27b22",
+      "outline": "3px solid #9c551e",
       "outlineOffset": "3px"
     },
     "browserSurfaces": {
-      "selectionBackground": "#d4e8db",
+      "selectionBackground": "#efdfeb",
       "caret": "var(--accent)",
-      "scrollbar": " #a3b4a8 var(--canvas)"
+      "scrollbar": " #9a8588 var(--canvas)"
     }
   },
   "components": [
@@ -62,7 +62,7 @@
       "refersTo": "button-primary",
       "description": "Main action, with disabled and keyboard states.",
       "html": "<button class=\"ds-primary\">Сохранить</button>",
-      "css": ".ds-primary{font:600 16px \"Segoe UI\",sans-serif;min-height:44px;padding:9px 16px;border:1px solid transparent;border-radius:5px;background:var(--accent,#225e47);color:white;cursor:pointer}.ds-primary:hover{background:#164932}.ds-primary:focus-visible{outline:3px solid #b27b22;outline-offset:3px}.ds-primary:disabled{opacity:.55;cursor:not-allowed}"
+      "css": ".ds-primary{font:600 16px \"Segoe UI\",sans-serif;min-height:44px;padding:9px 16px;border:1px solid transparent;border-radius:5px;background:var(--accent,#79374e);color:white;cursor:pointer}.ds-primary:hover{background:#60263d}.ds-primary:focus-visible{outline:3px solid #9c551e;outline-offset:3px}.ds-primary:disabled{opacity:.55;cursor:not-allowed}"
     },
     {
       "name": "Secondary button",
@@ -70,14 +70,14 @@
       "refersTo": "button-secondary",
       "description": "Supporting action without primary emphasis.",
       "html": "<button class=\"ds-secondary\">Обновить</button>",
-      "css": ".ds-secondary{font:600 16px \"Segoe UI\",sans-serif;min-height:44px;padding:9px 16px;border:1px solid var(--line,#d6dfd8);border-radius:5px;background:white;color:var(--ink,#172923);cursor:pointer}.ds-secondary:hover{background:#edf1eb}.ds-secondary:focus-visible{outline:3px solid #b27b22;outline-offset:3px}"
+      "css": ".ds-secondary{font:600 16px \"Segoe UI\",sans-serif;min-height:44px;padding:9px 16px;border:1px solid var(--line,#e2d5ce);border-radius:5px;background:white;color:var(--ink,#2b2430);cursor:pointer}.ds-secondary:hover{background:#f4ebe6}.ds-secondary:focus-visible{outline:3px solid #9c551e;outline-offset:3px}"
     },
     {
       "name": "Row action",
       "kind": "button",
       "description": "Compact action within a record table.",
       "html": "<button class=\"ds-row-action\">Изменить</button>",
-      "css": ".ds-row-action{font:600 16px \"Segoe UI\",sans-serif;min-height:44px;padding:8px;border:1px solid transparent;border-radius:5px;background:transparent;color:var(--accent,#225e47);cursor:pointer}.ds-row-action:hover{background:#e8efe9}.ds-row-action:focus-visible{outline:3px solid #b27b22;outline-offset:3px}"
+      "css": ".ds-row-action{font:600 16px \"Segoe UI\",sans-serif;min-height:44px;padding:8px;border:1px solid transparent;border-radius:5px;background:transparent;color:var(--accent,#79374e);cursor:pointer}.ds-row-action:hover{background:#efdfeb}.ds-row-action:focus-visible{outline:3px solid #9c551e;outline-offset:3px}"
     },
     {
       "name": "Labelled input",
@@ -85,19 +85,19 @@
       "refersTo": "input",
       "description": "Persistent label and native text input.",
       "html": "<label class=\"ds-field\">Название профиля<input class=\"ds-input\" value=\"\"/></label>",
-      "css": ".ds-field{display:flex;flex-direction:column;gap:7px;font:600 14px \"Segoe UI\",sans-serif;color:var(--ink,#172923)}.ds-input{font:16px \"Segoe UI\",sans-serif;min-height:44px;padding:10px 12px;border:1px solid #9baa9f;border-radius:5px;background:white;color:var(--ink,#172923);caret-color:var(--accent,#225e47)}.ds-input:focus-visible{outline:3px solid #b27b22;outline-offset:3px}"
+      "css": ".ds-field{display:flex;flex-direction:column;gap:7px;font:600 14px \"Segoe UI\",sans-serif;color:var(--ink,#2b2430)}.ds-input{font:16px \"Segoe UI\",sans-serif;min-height:44px;padding:10px 12px;border:1px solid #9a8588;border-radius:5px;background:white;color:var(--ink,#2b2430);caret-color:var(--accent,#79374e)}.ds-input:focus-visible{outline:3px solid #9c551e;outline-offset:3px}"
     },
     {
       "name": "Navigation item",
       "kind": "nav",
       "description": "Selected section in the local workspace.",
       "html": "<button class=\"ds-nav\" aria-current=\"page\">Профили кандидата</button>",
-      "css": ".ds-nav{font:700 14px \"Segoe UI\",sans-serif;min-height:40px;padding:8px 12px;border:1px solid transparent;border-radius:5px;text-align:left;background:#d5e3d4;color:#173e28;cursor:pointer}.ds-nav:hover{background:#dfe8dc}.ds-nav:focus-visible{outline:3px solid #b27b22;outline-offset:3px}"
+      "css": ".ds-nav{font:700 14px \"Segoe UI\",sans-serif;min-height:40px;padding:8px 12px;border:1px solid transparent;border-radius:5px;text-align:left;background:#f4c394;color:#382330;cursor:pointer}.ds-nav:hover{background:#f4c394}.ds-nav:focus-visible{outline:3px solid #9c551e;outline-offset:3px}"
     }
   ],
   "narrative": {
     "northStar": "Local workbench",
-    "overview": "Operate mode: readable records, inline editing and explicit feedback. The interface uses a quiet green and neutral palette for a daytime desktop workspace, adapting the same controls to mobile web. This records the implemented design, not a claim that the complete product is finished.",
+    "overview": "Operate mode: readable records, inline editing and explicit feedback. An editorial palette pairs warm paper with plum actions and an aubergine-ink sidebar, with a matching dark theme. This records the implemented design, not a claim that the complete product is finished.",
     "keyCharacteristics": [
       "Tables carry records; forms carry configuration.",
       "Primary actions remain distinct from secondary and row actions.",

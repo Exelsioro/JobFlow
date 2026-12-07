@@ -39,7 +39,7 @@ public sealed class GoogleOAuth(SecretStore secrets)
         });
     }
 
-    public async Task CompleteAsync(string state, string? code, HttpClient http, CancellationToken ct)
+    public async Task<Guid> CompleteAsync(string state, string? code, HttpClient http, CancellationToken ct)
     {
         if (!pending.TryRemove(state, out var grant) || grant.ExpiresAt <= DateTimeOffset.UtcNow ||
             string.IsNullOrWhiteSpace(code) || code.Length > 4096)
@@ -50,6 +50,7 @@ public sealed class GoogleOAuth(SecretStore secrets)
             ["redirect_uri"] = RedirectUri, ["code_verifier"] = grant.Verifier
         }, grant.Scope, null, ct);
         await secrets.SaveAsync(grant.IntegrationId, values, ct);
+        return grant.IntegrationId;
     }
 
     public async Task<Dictionary<string, string>> HeadersAsync(Integration integration, HttpClient http, CancellationToken ct)

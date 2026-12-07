@@ -42,7 +42,7 @@ public class GoogleAndDiscoveryTests
             }));
             await Assert.ThrowsAsync<ArgumentException>(() => oauth.CompleteAsync("wrong", "code", http, default));
             Assert.Equal(0, requests);
-            await oauth.CompleteAsync(query["state"], "code", http, default);
+            Assert.Equal(integration.Id, await oauth.CompleteAsync(query["state"], "code", http, default));
             await Assert.ThrowsAsync<ArgumentException>(() => oauth.CompleteAsync(query["state"], "code", http, default));
             var worker = new GoogleOAuth(secrets);
             Assert.Equal("Bearer renewed", (await worker.HeadersAsync(integration, http, default))["Authorization"]);

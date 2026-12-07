@@ -1,3 +1,15 @@
+<ng-template #actionStatus let-scope let-fallback="fallback">
+  @if(feedback();as status){
+    @if(fallback||status.scope===scope){
+      <div class="action-feedback" [class.local-action-feedback]="!fallback" [attr.data-state]="status.state">
+        <div [attr.role]="status.state==='error'?'alert':'status'">{{status.text}}</div>
+        @if(status.link){<a [href]="status.link.href">{{status.link.label}}</a>}
+        @if(status.result){<details><summary>{{status.result.title}}</summary><pre>{{status.result.content}}</pre></details>}
+        @if(fallback&&status.state!=='pending'){<button type="button" class="text-button" (click)="feedback.set(null)">Скрыть</button>}
+      </div>
+    }
+  }
+</ng-template>
 <a class="skip-link" href="#workspace-main" (click)="$event.preventDefault();mainContent.focus()">К содержимому</a>
 <app-live-notifications />
 <div class="workspace"><aside>
@@ -19,43 +31,425 @@
 <main #mainContent id="workspace-main" tabindex="-1"><header class="topbar"><label class="profile-picker">Рабочий профиль<select [disabled]="saving()" [ngModel]="profileId" (ngModelChange)="selectWorkspaceProfile($event)"><option value="">Выберите профиль</option>@for(p of data()['profiles']??[];track p['id']){<option [value]="p['id']">{{p['name']}}</option>}</select></label>
 <label class="theme-picker"><span class="sr-only">Тема оформления</span><select aria-label="Тема оформления" [ngModel]="theme" (ngModelChange)="setTheme($event)"><option value="system">Тема системы</option><option value="light">Светлая тема</option><option value="dark">Тёмная тема</option></select></label>
 <button class="secondary" (click)="refresh()" [disabled]="loading()">{{loading()?'Обновление…':'Обновить'}}</button></header>
-<div class="page"><div class="page-heading"><div><h1>{{current().title}}</h1>@if(section()!=='vacancies'&&section()!=='applications'){<p>{{current().description}}</p>}</div>
-@if(current().fields&&!editing()&&!(section()==='applications'&&recordId())){<button class="primary" (click)="create()">Создать</button>}</div>
+<div class="page"><div class="page-heading" data-action-scope="page"><div><h1 tabindex="-1">{{current().title}}</h1>@if(section()!=='vacancies'&&section()!=='applications'){<p>{{current().description}}</p>}</div>
+@if(current().fields&&!editing()&&!(section()==='applications'&&recordId())){<button class="primary" (click)="fromAction($event,true);create()">Создать</button>}</div>
+<ng-container [ngTemplateOutlet]="actionStatus" [ngTemplateOutletContext]="{$implicit: 'page'}"/>
 @if(loadWarning()){<div class="notice warning" role="status">{{loadWarning()}}</div>}
-@if(error()){<div class="notice error" role="alert">{{error()}}</div>}@if(message()){<div class="notice success" role="status">{{message()}}</div>}
-@if(section()==='platforms'&&platformLogin&&platformLoginProfileId===profileId){
-<section class="editor platform-login" aria-labelledby="platform-login-heading">
-<h2 id="platform-login-heading" tabindex="-1">Вход на {{platformLogin['name']}}</h2>
-@if(data()['browser-profiles']?.length){
-<p>Выберите сохранённый браузерный профиль. Чтобы агент использовал этот вход, укажите тот же профиль в настройках Workflow.</p>
-<label>Браузерный профиль<select [(ngModel)]="platformLoginBrowserId" [disabled]="saving()"><option value="">Выберите профиль</option>@for(browser of data()['browser-profiles'];track browser['id']){<option [value]="browser['id']">{{browser['name']}}</option>}</select></label>
-<div class="form-actions"><button type="button" class="primary" [disabled]="saving()||!platformLoginBrowserId" (click)="openPlatformLogin()">{{saving()?'Открываем браузер…':'Открыть сайт для входа'}}</button><button type="button" class="secondary" [disabled]="saving()" (click)="platformLogin=null">Отмена</button></div>
-} @else {
-<p>Создайте браузерный профиль: в нём будут сохранены входы на площадки.</p>
-<div class="form-actions"><button type="button" class="primary" (click)="platformLogin=null;navigate('browser-profiles');create()">Создать браузерный профиль</button><button type="button" class="secondary" (click)="platformLogin=null">Отмена</button></div>
-}
-</section>
-}
-@if(recordId()&&section()!=='applications'){<div class="related-record"><span>Открыта связанная запись</span><button type="button" class="secondary" (click)="clearRecord()">Показать все записи</button></div>}
-@if(prepareTarget){<section class="editor preparation-panel" aria-labelledby="preparation-heading"><h2 id="preparation-heading">Подготовить отклик</h2><p>{{prepareTarget['title']}} · {{prepareTarget['employer']}}</p><p>Служба проверит страницу, оценит соответствие, подготовит письмо и резюме. Отправка не выполняется. При неподтверждённых требованиях результат останется для вашего решения.</p>
-@if(preparationWorkflows().length){<label>Настройки подготовки<select [ngModel]="preparationWorkflowId" (ngModelChange)="preparationWorkflowId=$event;preparationOutsideAgeLimit=false">@for(workflow of preparationWorkflows();track workflow['id']){<option [value]="workflow['id']">{{workflow['name']}}</option>}</select></label>}
-@else{<p>Нет включённого браузерного workflow для этого профиля и площадки. <a href="#workflows">Настроить workflow</a></p>}
-@if(preparationFreshnessWarning()){<p role="status">{{preparationFreshnessWarning()}}</p>}
-@if(preparationWorkflowId){
-  <label class="checkbox"><input type="checkbox" [(ngModel)]="preparationOutsideAgeLimit" [disabled]="saving()"><span>Подготовить вне лимита возраста</span></label>
-}
-<div class="form-actions"><button type="button" class="primary" [disabled]="saving()||!preparationWorkflowId||(!!preparationFreshnessWarning()&&!preparationOutsideAgeLimit)" (click)="prepareApplication()">{{saving()?'Постановка в очередь…':'Начать подготовку'}}</button><button type="button" class="secondary" [disabled]="saving()" (click)="prepareTarget=null">Отмена</button></div></section>}
+@if(taskRunFilter()){<div class="related-record"><span id="related-record-heading" tabindex="-1">Запуски: {{display('scheduledTaskId', taskRunFilter())}}</span>
+<button type="button" class="secondary" (click)="clearRecord()">Показать все запуски</button></div>}
+@else if(recordId()&&section()!=='applications'){<div class="related-record"><span id="related-record-heading" tabindex="-1">Открыта связанная запись</span>
+<button type="button" class="secondary" (click)="clearRecord()">Показать все записи</button></div>}
 @if(['dashboard','workflows','workflow-runs'].includes(section()) && profileId){
   <app-workflow-progress [records]="data()['workflow-progress']" [profile]="profileId" [compact]="section()==='dashboard'" />
 }
 @if(section()==='dashboard'){
   <app-workspace-dashboard [records]="data()" [profile]="profileId" [busy]="saving()"
     (filter)="openApplicationQueue($event)" (createProfile)="navigate('profiles');create()"
-    (testBrowser)="command('browser/dry-run')" />
+    (testBrowser)="command('browser/dry-run', {}, {scope:'dashboard-browser', pending:'Проверяем браузер…'})">
+    <ng-container [ngTemplateOutlet]="actionStatus" [ngTemplateOutletContext]="{$implicit: 'dashboard-browser'}"/>
+  </app-workspace-dashboard>
 }
-@if(editing()&&section()==='tasks'){
-  <app-task-schedule-editor [task]="draft" [records]="data()" [busy]="saving()" (saved)="save()" (cancelled)="editing.set(false)" />
-}@else if(editing()){
+@if(section()==='resumes'){
+<form class="upload" data-action-scope="resume-upload" (ngSubmit)="fromAction($event);upload()"><h2>Загрузить PDF</h2><p>Используется профиль, выбранный вверху. Максимум — 10 МБ.</p>
+<label>Резюме<select name="resumeId" [(ngModel)]="resumeId"><option value="">Создать новое резюме</option>@for(r of uniqueResumes();track r['id']){@if(r['candidateProfileId']===profileId){<option [value]="r['id']">{{r['name']}} · новая версия</option>}}</select></label>
+<label>Файл<input type="file" accept=".pdf,application/pdf" (change)="chooseFile($event)" required></label><button class="primary" [disabled]="saving()||!file||!profileId">Загрузить версию</button>
+<ng-container [ngTemplateOutlet]="actionStatus" [ngTemplateOutletContext]="{$implicit: 'resume-upload'}"/></form>}
+
+@if(section()==='integrations'){<a class="button secondary" href="/api/export/vacancies.csv" download>Скачать вакансии в CSV</a>}
+@if(section()==='applications'&&recordId()){
+<section class="application-view" aria-labelledby="application-view-title">
+<div class="application-view-toolbar"><button type="button" class="text-button" (click)="clearRecord()">К списку откликов</button><button type="button" class="secondary" [disabled]="applicationDetailLoading()||saving()" (click)="loadApplication(recordId())">{{applicationDetailLoading()?'Обновление…':'Обновить состояние'}}</button></div>
+@if(applicationDetailError()){<div class="notice error" role="alert">{{applicationDetailError()}} Последнее полученное состояние не обновлено.</div>}
+@if(applicationDetail();as detail){
+@let application=detail['application'];
+@let ageBlocksPreparation=detail['preparationAgeLimit']&&['Discovered','Evaluating','Drafting','Blocked','Skipped'].includes(application.state);
+<header class="application-view-heading"><div><h2 id="application-view-title" tabindex="-1">{{detail['vacancy'].title}}</h2><p>{{detail['vacancy'].employer}} · {{display('candidateProfileId',application.candidateProfileId)}}</p></div><span class="application-status" [attr.data-state]="application.state">{{display('state',application.state)}}</span></header>
+<p class="application-state-hint">{{applicationStateHint(application.state)}}</p>
+<div class="application-meta"><span>Создано: {{display('createdAt',application.createdAt)}}</span><span>Состояние на {{display('observedAt',detail['observedAt'])}} · обновляется каждые 15 секунд</span></div>
+@if(detail['humanAction'];as handoff){
+  <section class="application-attention" data-action-scope="application-handoff" aria-labelledby="human-action-title">
+    <h3 id="human-action-title" tabindex="-1">{{handoff.attempted?'Проверьте результат отклика':'Требуется ваше действие в форме'}}</h3>
+    <p>{{handoff.reason}}</p>
+    <p>На момент паузы заполнено полей: {{handoff.filledFields}}. {{handoff.pdfAttached?'Выбранный PDF был прикреплён.':'Вложение PDF не подтверждено.'}}</p>
+    @if(handoff.live){
+      <p>{{handoff.attempted?'Попытка отправки уже была. JobFlow только проверит подтверждение площадки.':'Выполните запрошенное действие в открытой форме, не нажимая «Отправить». Затем вернитесь в карточку.'}}</p>
+      <div class="form-actions">
+        <button class="primary" type="button" [disabled]="saving()" (click)="fromAction($event,true);openHumanAction(application.id,handoff.token,handoff.browserId)">Открыть вкладку</button>
+        <button class="secondary" type="button" [disabled]="saving()" (click)="continueHumanAction(application.id,handoff.token)">{{handoff.attempted?'Проверить подтверждение':'Я закончил — продолжить'}}</button>
+      </div>
+    }@else if(handoff.live===false){
+      <p>Вкладка закрыта. {{handoff.attempted?'Проверьте историю откликов на площадке. Не отправляйте повторно.':'Содержимое полей не восстановить. Верните отклик в «Ожидает проверки», чтобы подготовить его заново.'}}</p>
+    }@else{<p>Не удалось связаться с браузером. Обновите состояние карточки.</p>}
+    <ng-container [ngTemplateOutlet]="actionStatus" [ngTemplateOutletContext]="{$implicit: 'application-handoff'}"/>
+  </section>
+}
+@else if(ageBlocksPreparation||detail['attention']){
+  <section class="application-attention" aria-labelledby="application-attention-title">
+    <h3 id="application-attention-title" tabindex="-1">Что мешает подготовке</h3>
+    @if(ageBlocksPreparation){
+      <p>Вакансия опубликована {{detail['vacancy']['publishedAt'] | date:'dd.MM.yyyy'}}. Лимит workflow — {{detail['preparationAgeLimit']}} дн. Для разовой перепроверки выберите «Подготовить отклик» и отметьте «Подготовить вне лимита возраста».</p>
+    }
+    @if(detail['attention']&&!(ageBlocksPreparation&&detail['ageOnlyAttention'])){
+      <p>{{ageBlocksPreparation?'Причина предыдущей остановки: ':''}}{{detail['attention']}}</p>
+    }
+  </section>
+}
+@else if(detail['externalDraftNotice'];as notice){
+  @if(['ReadyForReview','ReadyToSubmit','Blocked'].includes(application.state)){
+    <section class="application-attention" aria-labelledby="external-draft-notice-title">
+      <h3 id="external-draft-notice-title">{{notice.outcome==='Routed'?'Переадресация на площадку':notice.outcome==='Suspicious'?'Внешний сайт не подтверждён':'Внешний отклик не отправлен'}}</h3>
+      <p>{{notice.reason}}</p>
+    </section>
+  }
+}
+<div class="application-controls" data-action-scope="application-controls">
+@if(!applicationStatusEditing){<button id="application-change-status" type="button" class="secondary" [disabled]="saving()||!detail['allowedTransitions'].length||['Queued','Running'].includes(detail['clarification']?.status)" (click)="beginApplicationStatusChange()">Изменить статус</button>@if(!detail['allowedTransitions'].length){<span class="muted">Для текущего статуса нет доступных переходов.</span>}}
+@for(link of detail['vacancy'].sourceUrls || [detail['vacancy'].url];track link){@if(safeLink(link);as url){<a [href]="url" target="_blank" rel="noopener noreferrer">Вакансия · {{sourceHost(url)}}</a>}}
+@if(canPrepare(application)){<button type="button" class="text-button" [disabled]="saving()" (click)="fromAction($event,true);startPreparation(application)">Подготовить отклик</button>}
+@if(detail['externalDraft']){<button id="review-external-form" type="button" class="text-button" [disabled]="saving()" (click)="fromAction($event,true);reviewExternalDraft(application)">Проверить внешнюю форму</button>}
+@if(application.state==='ReadyToSubmit'&&!application.isTest&&!detail['externalDraft']&&browserDraft?.['id']!==application.id){<button type="button" class="text-button" [disabled]="saving()" (click)="fromAction($event);openBrowserDraft(application)">Открыть вакансию для заполнения</button>}
+@if(!application.isTest&&(application.state==='ReadyToSubmit'||application.state==='SubmissionUnknown'||(detail['externalDraft']&&application.state==='ReadyForReview'))){
+  <button type="button" class="text-button" [disabled]="saving()" (click)="fromAction($event);recordManualSubmission(application)">Отправлен вручную</button>
+}
+@if(application.state==='ReadyToSubmit'&&application.isTest){<button type="button" class="text-button" [disabled]="saving()" (click)="fromAction($event);testSubmit(application)">Проверить тестовую отправку</button>}
+@if(application.state==='Submitting'){<button type="button" class="text-button" [disabled]="saving()" (click)="fromAction($event);command('applications/'+application.id+'/mark-unknown')">Зафиксировать неизвестный результат</button>}
+</div>
+@if(!applicationStatusEditing){<ng-container [ngTemplateOutlet]="actionStatus" [ngTemplateOutletContext]="{$implicit: 'application-controls'}"/>}
+@if(browserDraft?.['id']===application.id&&application.state==='ReadyToSubmit'){
+<section class="editor" data-action-scope="browser-draft" aria-labelledby="browser-draft-title">
+<h3 id="browser-draft-title" tabindex="-1">Заполнение формы отклика</h3>
+@if(!browserPreview&&browserFilledCount===null){<p>Вакансия открыта в браузере. Откройте саму форму отклика на площадке, не отправляя её, затем вернитесь сюда и нажмите «Проверить открытую форму».</p>}
+@if(browserFilledCount!==null){
+  <p role="status">{{browserFilledCount ? 'Заполнено полей: ' + browserFilledCount + '. Проверьте их в браузере.' : 'Поля не изменились: подходящих пустых полей не оказалось. Проверьте форму в браузере.'}}</p>
+}
+<div class="form-actions"><button class="secondary" [disabled]="saving()" (click)="fromAction($event);inspectBrowserDraft()">Проверить открытую форму</button><button class="secondary" (click)="browserDraft=null;browserPreview=null">Закрыть панель</button></div>
+@if(browserPreview;as preview){
+<p>Адрес формы: {{preview['url']}}</p>
+@if(preview['forms'].length){
+<label>Форма<select [(ngModel)]="browserFormIndex"><option [ngValue]="null">Выберите форму</option>@for(form of preview['forms'];track form.index){<option [ngValue]="form.index">{{form.fields.length}} полей · {{form.fields[0].label||browserFieldLabels[form.fields[0].kind]}} ({{form.index+1}})</option>}</select></label>
+@for(form of preview['forms'];track form.index){
+@if(form.index===browserFormIndex){
+<ul>@for(field of form.fields;track field.index){<li>{{browserFieldLabels[field.kind]}} {{field.label}}</li>}</ul>
+}}
+<label>Имя для формы<input [(ngModel)]="browserContactName" maxlength="250"></label>
+<p>Для поля email используется {{preview['contactEmail']||'адрес из профиля'}}. Приложите резюме, проверьте данные и отправьте форму в браузере вручную.</p>
+<div class="form-actions"><button class="primary" [disabled]="saving()||browserFormIndex===null" (click)="fromAction($event);fillBrowserDraft()">Заполнить пустые поля</button></div>
+}@else{<p role="status">Поля для заполнения не найдены. Если площадка открыла только описание вакансии, войдите при необходимости и откройте форму в той же вкладке. Затем проверьте ещё раз.</p>}
+}
+<ng-container [ngTemplateOutlet]="actionStatus" [ngTemplateOutletContext]="{$implicit: 'browser-draft'}"/>
+</section>
+}
+@if(applicationStatusEditing){<form class="application-status-editor" data-action-scope="application-controls" (ngSubmit)="saveApplicationStatus()"><h3>Изменение статуса</h3><p>Текущий статус: <strong>{{display('state',application.state)}}</strong>. Выберите доступный следующий статус.</p><label>Новый статус<select id="application-next-state" name="applicationNextState" [(ngModel)]="applicationNextState" required><option value="">Выберите статус</option>@for(next of detail['allowedTransitions'];track next){<option [value]="next" [disabled]="next==='ReadyToSubmit'&&detail['approvalBlockers'].length">{{display('state',next)}}</option>}</select></label>
+@if(detail['approvalBlockers'].length&&detail['allowedTransitions'].includes('ReadyToSubmit')){<p class="muted">Для одобрения: {{detail['approvalBlockers'].join(' ')}}</p>}
+@if(detail['journalApprovalPending']&&detail['allowedTransitions'].includes('ReadyToSubmit')){<p><a href="#integrations">Настроить журнал откликов</a></p>}
+<p class="muted">Статус «Отправлена» фиксируется после подтверждения отправки.</p><div class="form-actions"><button type="submit" class="primary" [disabled]="saving()||!applicationNextState">Сохранить статус</button><button type="button" class="secondary" [disabled]="saving()" (click)="endApplicationStatusChange()">Отмена</button></div><ng-container [ngTemplateOutlet]="actionStatus" [ngTemplateOutletContext]="{$implicit: 'application-controls'}"/></form>}
+@if(applicationVacancyBrief(); as brief){
+  <section class="vacancy-brief" aria-labelledby="vacancy-brief-title">
+    <h3 id="vacancy-brief-title">Кратко о вакансии</h3>
+    <dl>
+      <div><dt>Место работы</dt><dd>{{brief.location || 'Не указано'}}</dd></div>
+      <div><dt>Формат</dt><dd>{{brief.mode || 'Не указан'}}</dd></div>
+      <div><dt>Зарплата</dt><dd>{{brief.salary || 'Не указана'}}</dd></div>
+      @if(brief.level){<div><dt>Уровень</dt><dd>{{brief.level}}</dd></div>}
+    </dl>
+    @if(brief.skills.length){
+      <h4>Технологии и навыки</h4>
+      <ul class="vacancy-skills">@for(skill of brief.skills;track skill){<li>{{skill}}</li>}</ul>
+    }
+    @if(brief.tasks.length){
+      <h4>Чем предстоит заниматься</h4>
+      <ul>@for(task of brief.tasks;track task){<li>{{task}}</li>}</ul>
+    }@else if(brief.overview){<h4>Из описания</h4><p>{{brief.overview}}</p>}
+    @if(brief.requirements.length){
+      <h4>Основные требования</h4>
+      <ul>@for(requirement of brief.requirements;track requirement){<li>{{requirement}}</li>}</ul>
+    }
+  </section>
+}
+<details class="application-clarification" [open]="!!detail['clarification']||!!detail['canClarify']&&applicationClarificationQuestions(detail).length>0"><summary>Уточнение по вакансии</summary>
+<p>Если вакансия, резюме и письмо вас устраивают, отвечать не нужно. Чтобы доработать материалы именно этого отклика, укажите факт или исправление.</p>
+@if(!detail['attention']&&applicationClarificationQuestions(detail).length){<p><strong>Что можно уточнить:</strong></p><ul>@for(question of applicationClarificationQuestions(detail);track $index){<li>{{question}}</li>}</ul>}
+@if(detail['clarification'];as clarification){<p role="status"><strong>{{clarificationStatus(clarification.status)}}</strong> · {{display('submittedAt',clarification.submittedAt)}}</p><details><summary>Переданные уточнения</summary>@for(note of detail['clarificationHistory'];track note.id){<p class="application-copy">{{note.text}}</p>}</details>}
+@if(['Queued','Running'].includes(detail['clarification']?.status)){<p class="muted">Доработка ещё не завершена. Ниже показаны материалы, привязанные к отклику на текущий момент.</p>}
+@if(detail['canClarify']){
+  @let busy = saving()||['Queued','Running'].includes(detail['clarification']?.status);
+  <form (ngSubmit)="submitApplicationClarification()">
+    <label for="application-clarification-text">Ваше уточнение
+      <textarea id="application-clarification-text" name="applicationClarificationText" rows="4" maxlength="6000" required [ngModel]="applicationClarificationText" (ngModelChange)="updateApplicationClarification($event)" [disabled]="busy" placeholder="Например: уточните формулировку о проекте или подтвердите требуемый опыт."></textarea>
+    </label>
+    <label class="checkbox"><input type="checkbox" name="clarificationOutsideAgeLimit" [(ngModel)]="clarificationOutsideAgeLimit" [disabled]="busy"><span>Доработать вне лимита возраста</span></label>
+    <div class="form-actions">
+      <button type="submit" class="primary" [disabled]="busy||!applicationClarificationText.trim()">Передать уточнение</button>
+      <span class="muted">Повторная оценка, доработка документов и проверка. Отправки работодателю не будет.</span>
+    </div>
+  </form>
+}
+@else{<p class="muted">Автоматическая доработка недоступна: требуется связанный workflow и отклик без попытки отправки.</p>}
+<ng-container [ngTemplateOutlet]="actionStatus" [ngTemplateOutletContext]="{$implicit: 'application-clarification'}"/>
+</details>
+<div class="application-content">
+<section aria-labelledby="application-letter-title">
+  <div class="application-section-heading">
+    <h3 id="application-letter-title" tabindex="-1">Текущее письмо</h3>
+    <div class="application-letter-actions" data-action-scope="application-letter">
+      @if(application.coverLetter){<button type="button" class="text-button" (click)="copyLetter(application.id, application.coverLetter)">Скопировать</button>}
+      @if(['Drafting','ReadyForReview'].includes(application.state)){<button type="button" class="text-button" [disabled]="saving()" (click)="fromAction($event,true);editLetter(application)">Изменить письмо</button>}
+    </div>
+  </div>
+  <ng-container [ngTemplateOutlet]="actionStatus" [ngTemplateOutletContext]="{$implicit: 'application-letter'}"/>
+  <div class="muted" role="status">@if(letterCopyStatus()?.id===application.id){ {{letterCopyStatus()?.text}} }</div>
+  @if(application.coverLetter){<div class="application-letter">{{application.coverLetter}}</div>}
+  @else{<p class="muted">Письмо ещё не подготовлено.</p>}
+</section>
+<section aria-labelledby="application-resume-title"><h3 id="application-resume-title">Резюме этого отклика</h3>@if(detail['resume'];as resume){<p>{{resume.origin==='AgentGenerated'?'Адаптированное резюме':'Исходное резюме'}} · версия {{resume.version}}</p><p class="application-resume-note">{{resume.originalName}}</p>@if(['Blocked','Discovered','Evaluating','Drafting'].includes(application.state)&&resume.origin!=='AgentGenerated'){<p class="muted">Адаптация ещё не завершена. К отклику привязана исходная версия.</p>}<a [href]="'/api/resumes/versions/'+resume.id+'/download'">Скачать этот PDF</a>@if(applicationPdf();as pdf){<details class="application-pdf-preview"><summary>Просмотреть этот PDF</summary><iframe class="application-pdf" [src]="pdf" title="Текущий PDF, привязанный к отклику"></iframe><p class="muted">Если браузер не отображает PDF, скачайте его по ссылке выше.</p></details>}}@else{<p class="muted">Версия резюме недоступна.</p>}</section>
+</div>
+@if(detail['evaluation'];as evaluation){
+  @let assessment=readEvaluation(evaluation);
+  <section class="application-assessment">
+    <h3>{{detail['evaluationIsCurrent']===false?'Предыдущая оценка вакансии':'Последняя оценка вакансии'}}</h3>
+    @if(detail['evaluationIsCurrent']===false){<p class="muted">Новой оценки по текущему состоянию нет.</p>}
+    @else{
+      <p><strong>{{display('evaluationDecision',assessment['evaluationDecision'])}}</strong> · {{display('createdAt',evaluation.createdAt)}}</p>
+      <p class="application-copy">{{assessment['evaluationRationale']}}</p>
+      @for(group of evaluationLists;track group.key){
+        @if(assessment[group.key]?.length){<h4>{{group.label}}</h4><ul>@for(item of assessment[group.key];track $index){<li>{{item}}</li>}</ul>}
+      }
+      @if(assessment['historicalEvaluationNotes']?.length){
+        <details class="application-assessment-notes">
+          <summary>Заметки прежней оценки</summary>
+          <p class="muted">Могут включать условия работодателя и уже известные данные. Отвечать на эти заметки необязательно.</p>
+          <ul>@for(note of assessment['historicalEvaluationNotes'];track $index){<li>{{note}}</li>}</ul>
+        </details>
+      }
+    }
+  </section>
+}
+<section class="application-response"><h3>Ответ работодателя</h3><p>{{responseLabels[application.responseStatus]||application.responseStatus||'Ответ пока не зафиксирован.'}}</p>@if(application.responseStatusAt){<p class="muted">Обновлено источником: {{display('responseStatusAt',application.responseStatusAt)}}</p>}</section>
+@if(detail['history'].length){<details class="application-history"><summary>История изменения отклика</summary><ol>@for(event of detail['history'];track event.id){<li><time>{{display('createdAt',event.createdAt)}}</time><p>{{applicationHistoryText(event)}}</p></li>}</ol></details>}
+}@else if(applicationDetailLoading()){<p role="status">Загружаем текущее состояние отклика…</p>}
+</section>
+}
+@if(current().columns&&!(section()==='applications'&&recordId())){
+@let isCatalogue=section()==='vacancies';
+@let isQueue=section()==='applications';
+@if(isCatalogue||isQueue){
+  @if(isQueue){
+    <div class="queue-switch" role="group" aria-label="Очереди откликов">
+      @for(group of applicationQueues();track group.label){
+        <button type="button" [attr.aria-pressed]="selectedQueue()===group.key" (click)="selectQueue(group.key)">{{group.label}} <b>{{group.count}}</b></button>
+      }
+    </div>
+  }
+  <div class="job-tools">
+    <label class="job-search"><span class="sr-only">Поиск по названию или работодателю</span><input type="search" placeholder="Название или работодатель" [ngModel]="query()" (ngModelChange)="query.set($event)"></label>
+    @if(isCatalogue){
+      <details #evaluationMenu class="state-filter" (keydown.escape)="evaluationMenu.open=false; evaluationSummary.focus()">
+        <summary #evaluationSummary><span class="sr-only">Фильтр оценок: </span>{{vacancyEvaluationFilterLabel()}}</summary>
+        <div class="state-menu" role="group" aria-label="Оценки вакансий">
+          @for(value of vacancyEvaluationOptions;track value){
+            <label class="checkbox"><input #option type="checkbox" [checked]="vacancyEvaluationFilter().includes(value)" (change)="toggleVacancyEvaluation(value,option.checked)">{{vacancyEvaluationLabels[value]}}</label>
+          }
+          @if(vacancyEvaluationFilter().length){<button type="button" class="text-button" (click)="vacancyEvaluationFilter.set([])">Сбросить оценки</button>}
+        </div>
+      </details>
+      <label><span class="sr-only">Статус обработки</span><select [ngModel]="vacancyStatusFilter()" (ngModelChange)="vacancyStatusFilter.set($event)">@for(value of vacancyStatusOptions;track value){<option [value]="value">{{applicationStatusLabels[value]}}</option>}</select></label>
+      <label class="checkbox"><input type="checkbox" [ngModel]="vacancyArchive()" (ngModelChange)="vacancyArchive.set($event)">Архив</label>
+    }@else{
+      <details class="state-filter"><summary>{{applicationStatusFilterLabel()}}</summary>
+        <div class="state-menu" role="group" aria-label="Фильтр по статусам">
+          @for(value of applicationStatusOptions;track value){<label class="checkbox"><input #check type="checkbox" [checked]="applicationStatusFilter().includes(value)" (change)="toggleApplicationStatus(value,check.checked)">{{applicationStatusLabels[value]}}</label>}
+          @if(hasApplicationFilter()){<button type="button" class="text-button" (click)="applicationStatusFilter.set([])">Сбросить статусы</button>}
+        </div>
+      </details>
+      <label><span class="sr-only">Сортировка откликов</span><select [ngModel]="applicationSort()" (ngModelChange)="applicationSort.set($event)">
+        <option value="newest">Сначала новые</option><option value="status-asc">По статусу: А–Я</option><option value="status-desc">По статусу: Я–А</option>
+      </select></label>
+    }
+    <span class="job-count" aria-live="polite">Найдено: {{rows().length}}</span>
+  </div>
+}@else{
+  <div class="list-heading"><h2>Записи @if(data()[section()]){<span class="count">{{rows().length}}</span>}</h2><label class="search"><span class="sr-only">Поиск записей</span><input type="search" placeholder="Поиск по записям" [ngModel]="query()" (ngModelChange)="query.set($event)"></label></div>
+}
+@if(section()==='tasks'&&selectedVisibleTasks().length){
+  <div class="form-actions task-selection" data-action-scope="selected-tasks">
+    <button type="button" class="secondary danger" [disabled]="saving()" (click)="fromAction($event);removeTasks(selectedVisibleTasks())">Удалить выбранные ({{selectedVisibleTasks().length}})</button>
+    <button type="button" class="text-button" (click)="selectVisibleTasks(false)">Снять выбор</button>
+  </div>
+  <ng-container [ngTemplateOutlet]="actionStatus" [ngTemplateOutletContext]="{$implicit: 'selected-tasks'}"/>
+}
+@if(rows().length){
+@if(isCatalogue){
+  <div class="job-catalogue">
+    <div class="catalogue-heading" aria-hidden="true"><span>Должность и работодатель</span><span>Источник</span><span>Соответствие</span><span>Дата</span></div>
+    @for(row of rows();track row['id']){
+      <details class="vacancy-entry" [open]="recordId()===row['id']">
+        <summary>
+          <span class="job-identity"><strong>{{row['title']}}</strong><small>{{row['employer']||'Работодатель не указан'}}@if(row['location']){ · {{row['location']}}}@if(row['workMode']){ · {{row['workMode']}}}@if(row['salaryMax']){ · до {{row['salaryMax']}} {{row['currency']}}}@if(row['availability']==='Closed'){ · Закрыта у источника}</small></span>
+          <span class="job-source">{{row['url']?sourceHost(row['url']):display('jobPlatformId',row['jobPlatformId'])}}@if(row['sourceUrls']?.length>1){ <small>+{{row['sourceUrls'].length-1}}</small>}</span>
+          <span class="verdict" [attr.data-verdict]="row['evaluationDecision']">{{display('evaluationDecision',row['evaluationDecision'])}}</span>
+          <span class="job-date">{{(row['publishedAt']||row['createdAt']) | date:'dd.MM.yyyy'}}<small>{{row['publishedAt']?'публикация':'добавлена'}}</small></span>
+        </summary>
+        <div class="vacancy-sheet">
+          <div><h3>О вакансии</h3>
+            @if(row['requiredSkills']){<p>{{row['requiredSkills']}}</p>}
+            <p class="posting-description">{{row['description']||'Описание не загружено.'}}</p>
+            @for(link of row['sourceUrls']?.length?row['sourceUrls']:[row['url']];track link){@if(safeLink(link);as url){<a class="posting-source" [href]="url" target="_blank" rel="noopener noreferrer">{{sourceHost(url)}}</a>}}
+            @if(row['externalId']){<small class="external-ref">ID источника: {{row['externalId']}}</small>}
+          </div>
+          <div><h3>Оценка для профиля</h3><p>{{row['evaluationRationale']||(row['evaluationDecision']==='Unevaluated'?'Для этого профиля оценки пока нет.':display('evaluationDecision',row['evaluationDecision']))}}</p>
+            @if(row['candidateQuestions']?.length){<ul>@for(question of row['candidateQuestions'];track $index){<li>{{question}}</li>}</ul>}
+            <p>Обработка: <strong>{{applicationStatusLabels[row['applicationStatus']]}}</strong></p>
+            <div class="catalogue-actions" [attr.data-action-scope]="rowScope(row)">
+              @if(row['applicationId']){<a [href]="recordLink('applications',row['applicationId'])">Открыть отклик</a>}
+              @if(canPrepare(row)){<button class="secondary" [disabled]="saving()" (click)="fromAction($event,true);startPreparation(row)">Подготовить отклик</button>}
+              @if(latestEvaluation(row)){<button class="text-button" (click)="showEvaluation(row)">Открыть оценку</button>}
+              @if(!row['isArchived']){<button class="text-button" [disabled]="saving()||!profileId" (click)="fromAction($event);evaluate(row,!!latestEvaluation(row))">{{latestEvaluation(row)?'Переоценить':'Оценить'}} по правилам</button>
+                <button class="text-button danger" [disabled]="saving()" (click)="fromAction($event);removeVacancy(row)">Удалить из поиска</button>
+              }@else{<button class="secondary" [disabled]="saving()" (click)="fromAction($event);restoreVacancy(row)">Восстановить</button>}
+            </div>
+            <ng-container [ngTemplateOutlet]="actionStatus" [ngTemplateOutletContext]="{$implicit: rowScope(row)}"/>
+          </div>
+        </div>
+      </details>
+    }
+  </div>
+}@else if(isQueue){
+  <div class="application-list-table job-queue"><table><thead><tr><th>Вакансия</th><th>Состояние отклика</th><th>Создан</th><th>Следующий шаг</th></tr></thead><tbody>
+    @for(row of rows();track row['id']){
+      @let vacancy=vacanciesById().get(row['vacancyId']);
+      <tr><td class="job-identity"><strong>{{vacancy?.['title']||'Вакансия недоступна'}}</strong><small>{{vacancy?.['employer']}}@if(!profileId){ · {{display('candidateProfileId',row['candidateProfileId'])}}}@if(row['isTest']){ · Тестовый отклик}</small></td>
+        <td><span class="application-status" [attr.data-state]="row['state']">{{display('state',row['state'])}}</span>
+          @if(row['responseStatus']){<small>{{responseLabels[row['responseStatus']]||row['responseStatus']}} @if(row['responseStatusAt']){ · {{row['responseStatusAt'] | date:'dd.MM.yyyy'}}}</small>}
+        </td>
+        <td class="queue-date"><time [attr.datetime]="row['createdAt']" [title]="display('createdAt',row['createdAt'])">{{row['createdAt'] | date:'dd.MM.yyyy'}}</time></td>
+        <td><a class="queue-action" [href]="recordLink('applications',row['id'])">{{nextAction[row['state']]||'Открыть отклик'}}</a></td>
+      </tr>
+    }
+  </tbody></table></div>
+}@else{<div class="table-wrap" [class.notifications-table]="section()==='notifications'"><table><thead><tr>@if(section()==='tasks'){<th class="task-select"><input #allTasks type="checkbox" aria-label="Выбрать все доступные задания в списке" [disabled]="!removableTasks().length" [checked]="removableTasks().length>0&&selectedVisibleTasks().length===removableTasks().length" [indeterminate]="selectedVisibleTasks().length>0&&selectedVisibleTasks().length<removableTasks().length" (change)="selectVisibleTasks(allTasks.checked)"></th>}@for(col of listColumns();track col){<th>{{columnLabel(col)}}</th>}<th aria-label="Действия"></th></tr></thead><tbody>
+@for(row of rows();track row['versionId']||row['id']||row['name']){<tr [attr.data-action-scope]="rowScope(row)">
+@if(section()==='tasks'){<td class="task-select"><input #taskCheck type="checkbox" [attr.aria-label]="'Выбрать задание: '+row['name']" [disabled]="!!row['leaseUntil']" [checked]="!row['leaseUntil']&&selectedTasks().has(row['id'])" (change)="selectTask(row['id'],taskCheck.checked)"></td>}
+@for(col of listColumns();track col){<td [attr.data-label]="columnLabel(col)" [class.state]="col==='state'||col==='status'||col==='evaluationDecision'" [class.evaluation-reason]="col==='evaluationRationale'">
+@if(section()==='tasks'&&col==='scheduleSummary'){ {{scheduleDescription(row)}} }
+@else if(section()==='tasks'&&col==='kind'){ {{taskKinds[row[col]]||row[col]}} }
+@else if(section()==='tasks'&&col==='nextRunAt'&&!row['enabled']&&!row['runRequested']){ — }
+@else if(col==='url'&&safeLink(row[col]);as url){<a [href]="url" target="_blank" rel="noopener noreferrer">{{row[col]}}</a>}
+@else if(col==='vacancyId'&&vacancyUrl(row);as url){<a [href]="url" target="_blank" rel="noopener noreferrer">{{display(col,row[col])}}</a>}
+@else if(col==='browserMode'){ {{browserModeLabels[row[col]]||'Не запущен'}} }
+@else if(col==='vacancySource'){ {{vacancySourceLabels[row[col]]||vacancySourceLabels['search']}} }
+@else if(col==='applicationStatus'){ {{applicationStatusLabels[row[col]]||row[col]}} }
+@else if(section()==='notifications'&&col==='kind'){<span class="notification-kind" [attr.data-kind]="row['kind']">{{notificationKindLabel(row['kind'])}}</span>}
+@else if(section()==='notifications'&&col==='title'){<strong>{{row[col]}}</strong>
+  @if(notificationActions().get(row['id']);as action){<div><a class="notification-action" [href]="action.href">{{action.label}}</a></div>}
+}
+@else if(section()==='feedback'&&col==='subject'&&recordId()===row['id']&&routeAction()==='message'){<strong>{{row[col]}}</strong><p class="notification-message">{{row['body']}}</p>}
+@else if(section()==='notifications'&&col==='message'){<p class="notification-message">{{row[col]}}</p>@if(row['rawMessage']&&row['rawMessage']!==row[col]){<details class="notification-details"><summary>Подробности проверки</summary><p>{{row['rawMessage']}}</p></details>}}
+@else if(['error','attentionDetails'].includes(col)&&row[col]){<details class="notification-details"><summary>{{col==='error'?'Технические подробности':'Что нужно уточнить'}}</summary><p>{{row[col]}}</p></details>}
+@else{ {{col==='jobPlatformIds'?selectedPlatforms(row).map(platformName).join(', '):display(col,row[col])}} }
+</td>}
+<td class="actions" data-label="Действия"><div class="row-actions">
+@if(section()==='workflow-runs'){<details class="run-details" [open]="recordId()===row['id']&&routeAction()==='details'"><summary>Подробности</summary><dl>@for(key of runDetailColumns();track key){<dt>{{columnLabel(key)}}</dt><dd>{{display(key,row[key])}}</dd>}</dl></details>}
+@if(cliDiagnosticUrl(row);as diagnostic){<a [href]="diagnostic" target="_blank" rel="noopener noreferrer">Ошибка CLI</a>}
+@if(section()!=='notifications'){@if(diagnosticUrl(row);as diagnostic){<a [href]="diagnostic+'/screen'" target="_blank" rel="noopener noreferrer">Снимок страницы</a><a [href]="diagnostic" target="_blank" rel="noopener noreferrer">Диагностика</a>}}
+@if(section()==='services'){<button class="text-button" [disabled]="saving()" (click)="fromAction($event);command('services/'+row['role']+'/start')">Запустить</button><button class="text-button" [disabled]="saving()" (click)="fromAction($event);command('services/'+row['role']+'/pause')">Пауза</button><button class="text-button" [disabled]="saving()" (click)="fromAction($event);command('services/'+row['role']+'/stop')">Остановить</button>}
+@if(section()==='notifications'){
+@if(row['vacancyId']){<a [href]="recordLink('vacancies',row['vacancyId'])">Карточка вакансии</a>}
+@if(row['evaluationId']){<a [href]="recordLink('evaluations',row['evaluationId'])">Оценка и уточнения</a>}
+@if(row['applicationId']){<a [href]="recordLink('applications',row['applicationId'])">Открыть отклик</a>}
+@if(row['workflowRunId']){<a [href]="recordLink('workflow-runs',row['workflowRunId'])">Результат запуска</a>}
+@if(canPrepare(row)){<button type="button" class="text-button" [disabled]="saving()" (click)="fromAction($event,true);startPreparation(row)">Подготовить отклик</button>}
+@if(safeLink(row['url'])){<a [href]="row['url']" target="_blank" rel="noopener noreferrer">Вакансия на площадке</a>}
+<button class="text-button" [disabled]="saving()||row['readAt']" (click)="fromAction($event);command('notifications/'+row['id']+'/read')">{{row['readAt']?'Прочитано':'Отметить прочитанным'}}</button>
+@if(diagnosticUrl(row);as diagnostic){<a [href]="diagnostic+'/screen'" target="_blank" rel="noopener noreferrer">Снимок страницы</a><a [href]="diagnostic" target="_blank" rel="noopener noreferrer">Диагностика</a>}}
+@if(section()==='evaluations'&&canPrepare(row)){<button type="button" class="text-button" [disabled]="saving()" (click)="fromAction($event,true);startPreparation(row)">Подготовить отклик</button>}
+@if(section()==='resumes'&&row['origin']!=='AgentGenerated'){<button class="text-button" (click)="fromAction($event,true);dossierVersion=row;dossierAgentId=''">Извлечь досье агентом</button>}
+@if(section()==='generated-resumes'){<a [href]="'/api/resumes/versions/'+row['versionId']+'/download'">Скачать PDF</a><a [href]="'/api/resumes/versions/'+row['sourceResumeVersionId']+'/download'">Исходный PDF</a><button class="text-button" (click)="fromAction($event,true);showActionDetails('Факты адаптации',row['adaptationJson'])">Факты адаптации</button>@if(row['agentExecutionId']){<a [href]="recordLink('executions',row['agentExecutionId'])">Вызов агента</a>}@if(vacancyUrl(row)){<a [href]="vacancyUrl(row)" target="_blank" rel="noopener noreferrer">Открыть вакансию</a>}}
+@if(section()==='dossier-proposals'){<button class="text-button" (click)="fromAction($event,true);showActionDetails('Предложение по досье',row['profileJson'])">Просмотреть предложение</button><button class="text-button" [disabled]="saving()||row['confirmedAt']" (click)="fromAction($event);confirmDossier(row)">Подтвердить досье</button>}
+@if(section()==='integrations'){
+ @if(row['kind']==='csv'){<button class="text-button" (click)="fromAction($event,true);importIntegration=row;csvText=''">Импорт CSV</button>}
+ @else{<button class="text-button" [disabled]="saving()||!row['enabled']" (click)="fromAction($event);command('integrations/'+row['id']+'/pull')">Прочитать источник</button><button class="text-button" (click)="fromAction($event,true);secretConnection=row;secretJson='{}'">Секреты</button>}
+ @if(row['kind']==='csv'||row['kind']==='google-sheets'){
+   @if(row['journalApprovalPending']){<button type="button" class="text-button" [disabled]="saving()" (click)="fromAction($event);declareNoPriorJournal(row)">Старого журнала нет</button>}
+   @else if(!row['importConfirmed']){<span>Старого журнала нет</span>}
+ }
+}
+@if(section()==='integrations'&&['google-sheets','gmail'].includes(row['kind'])){<button class="text-button" [disabled]="saving()" (click)="fromAction($event,true);connectGoogle(row)">Подключить Google</button>}
+@if(section()==='integrations'&&row['kind']==='google-sheets'){<button class="text-button" [disabled]="saving()||!row['enabled']" (click)="fromAction($event,true);openSheetExport(row)">Экспорт в Sheets</button>}
+@if(section()==='imports'){<button class="text-button" (click)="fromAction($event,true);showActionDetails('Строки импорта',row['rowsJson'])">Просмотр строк</button><button class="text-button" [disabled]="saving()||row['status']!=='Preview'" (click)="fromAction($event);command('imports/'+row['id']+'/confirm')">Подтвердить импорт</button>}
+@if(section()==='feedback'){<button class="text-button" (click)="fromAction($event,true);feedbackEvent=row;feedbackApplicationId=''">Связать с откликом</button><button class="text-button" (click)="fromAction($event,true);showActionDetails(row['subject'] || 'Сообщение',row['body'])">Прочитать</button><button class="text-button" [disabled]="saving()||!row['needsAction']" (click)="fromAction($event);command('feedback/'+row['id']+'/acknowledge')">Отметить обработанным</button>}
+@if(section()==='mcp'){<button class="text-button" [disabled]="saving()||!row['enabled']" (click)="fromAction($event);command('mcp/'+row['id']+'/discover')">Проверить инструменты</button><button class="text-button" (click)="fromAction($event,true);secretConnection=row;secretJson='{}'">Секреты</button>}
+@if(section()==='workflows'){<button class="text-button" [disabled]="saving()||!row['enabled']" (click)="fromAction($event);command('workflows/'+row['id']+'/run')">Запустить workflow</button>}
+@if(section()==='workflows'&&row['executionMode']==='browser'&&row['browserProfileId']){<button class="text-button" [disabled]="saving()" (click)="fromAction($event,true);showWorkflowBrowser(row)">Открыть браузер для входа</button>}
+@if(section()==='evaluations'){
+<details class="evaluation-details"><summary>Подробности оценки</summary><dl>
+@for(group of evaluationLists;track group.key){<dt>{{group.label}}</dt><dd>
+@if(row[group.key]?.length){<ul>@for(item of row[group.key];track $index){<li>{{item}}</li>}</ul>}
+@else{Не указано.}
+</dd>}
+</dl>
+@if(row['candidateQuestions']?.length){<p><strong>Вопросы к кандидату</strong></p><ul>@for(question of row['candidateQuestions'];track $index){<li>{{question}}</li>}</ul>}
+@if(row['historicalEvaluationNotes']?.length){<p><strong>Заметки прежней оценки</strong></p><ul>@for(note of row['historicalEvaluationNotes'];track $index){<li>{{note}}</li>}</ul>}
+</details>
+}
+@if(['profiles','profile-answers','agents','providers','workflows','mcp','integrations','tasks','accounts','platforms'].includes(section())){<button class="text-button" [disabled]="saving()" (click)="fromAction($event,true);edit(row)">Изменить</button>}
+@if(section()==='profile-answers'){<button class="text-button danger" [disabled]="saving()" (click)="fromAction($event);removeProfileAnswer(row)">Удалить</button>}
+@if(section()==='platforms'&&row['adapter']!=='test-form'&&safeLink(row['url'])){<button type="button" class="text-button" [disabled]="saving()||loading()" [attr.aria-label]="'Авторизоваться на площадке '+row['name']" (click)="fromAction($event,true);authorizePlatform(row)">{{platformLoginOpeningId===row['id']?'Открываем браузер…':'Авторизоваться'}}</button>}
+@if(section()==='agents'){<button class="text-button" (click)="fromAction($event,true);copy(row)">Копировать</button><button class="text-button" (click)="fromAction($event,true);activeAgent=row;agentInput=''" [disabled]="!row['enabled']">Запустить</button>}
+@if(section()==='providers'){<button class="text-button" [disabled]="saving()||!row['enabled']" (click)="fromAction($event);command('providers/'+row['id']+'/test')">Проверить</button>}
+@if(section()==='resumes'){<button class="text-button" [disabled]="saving()||row['isPrimary']" (click)="fromAction($event);command('resumes/'+row['id']+'/primary')">Сделать основным</button><a [href]="'/api/resumes/versions/'+row['versionId']+'/download'">Скачать</a>}
+@if(section()==='platforms'&&['headhunter','greenhouse'].includes(row['adapter'])){<button class="text-button" [disabled]="saving()" (click)="fromAction($event);command('platforms/'+row['id']+'/discover')">Найти вакансии</button>}
+@if(section()==='platforms'&&row['adapter']==='test-form'){<button class="text-button" [disabled]="saving()" (click)="fromAction($event);command('platforms/'+row['id']+'/discover')">Извлечь тестовую вакансию</button>}
+@if(section()==='tasks'){<button class="text-button" [disabled]="saving()" (click)="fromAction($event);command('tasks/'+row['id']+'/run')">Запустить</button><button class="text-button" [disabled]="saving()" (click)="fromAction($event);command('tasks/'+row['id']+(row['enabled']?'/pause':'/resume'))">{{row['enabled']?'Пауза':'Включить'}}</button><button class="text-button" [disabled]="saving()" (click)="fromAction($event);command('tasks/'+row['id']+'/stop')">Остановить</button><button type="button" class="text-button danger" [disabled]="saving()||!!row['leaseUntil']" (click)="fromAction($event);removeTasks([row])">Удалить</button>}
+@if(section()==='browser-profiles'){<button class="text-button" [disabled]="saving()" (click)="fromAction($event);command('browser-profiles/'+row['id']+(row['busy']?'/close':'/open'))">{{row['busy']?'Закрыть':'Авторизоваться'}}</button><button class="text-button danger" [disabled]="saving()||row['busy']" (click)="fromAction($event);removeBrowser(row)">Удалить</button>}
+@if(section()==='browser-profiles'){<button class="text-button" [disabled]="saving()" (click)="fromAction($event,true);showRemoteBrowser(row['id'])">Управлять браузером</button>}
+</div><ng-container [ngTemplateOutlet]="actionStatus" [ngTemplateOutletContext]="{$implicit: rowScope(row)}"/></td></tr>}</tbody></table></div>}}
+@else if(!data()[section()]){
+  <div class="empty" role="status">{{loading() ? 'Загружаем записи…' : 'Данные раздела не получены.'}}</div>
+}
+@else if(taskRunFilter()&&!query()){
+  <div class="empty"><h2>У этого задания пока нет запусков</h2><p>Запись появится здесь, когда служба начнёт работу.</p></div>
+}
+@else if(recordId()){
+  <div class="empty"><h2>Связанная запись не найдена</h2><button type="button" class="secondary" (click)="clearRecord()">Вернуться к списку</button></div>
+}
+@else if(isQueue && selectedQueue()!=='all' && !hasApplicationFilter() && !query()){
+  <div class="empty"><h2>{{selectedQueue()==='replies'?'Ответов работодателей пока нет':'Нет откликов, где нужно ваше действие'}}</h2>
+    <button type="button" class="secondary" (click)="selectQueue('all')">Показать все отклики</button>
+  </div>
+}
+@else if(hasApplicationFilter()){
+  <div class="empty"><h2>{{query()?'Совпадений нет':'Нет откликов с выбранными статусами'}}</h2>
+    <button type="button" class="secondary" (click)="applicationStatusFilter.set([])">Сбросить фильтр статусов</button>
+  </div>
+}
+@else{<div class="empty"><h2>{{query()||hasVacancyFilters()?'Совпадений нет':section()==='vacancies'&&vacancyArchive()?'Архив пуст':'Здесь пока нет записей'}}</h2><p>{{hasVacancyFilters()?'Измените фильтры статуса и оценки или поисковый запрос.':query()?'Попробуйте другой запрос.':section()==='vacancies'&&vacancyArchive()?'Здесь будут вакансии, удалённые из поиска. Их можно восстановить вместе с сохранённой историей.':'Данные появятся после настройки или первого запуска. Демонстрационные записи не добавляются автоматически.'}}</p></div>}}
+<dialog #actionDialog class="action-dialog" [class.action-dialog-wide]="panelKind()==='browser'" [attr.aria-label]="panelTitle(panelKind())" (cancel)="closeActionPanel($event)">
+@if(panelKind();as panel){
+  <div #actionPanel class="action-dialog-body" [attr.data-action-scope]="'panel:'+panel">
+@if(panel==='login'&&platformLogin){
+<section class="editor platform-login" aria-labelledby="platform-login-heading">
+<h2 id="platform-login-heading" tabindex="-1">Вход на {{platformLogin['name']}}</h2>
+@if(data()['browser-profiles']?.length){
+<p>Выберите сохранённый браузерный профиль. Чтобы агент использовал этот вход, укажите тот же профиль в настройках Workflow.</p>
+<label>Браузерный профиль<select [(ngModel)]="platformLoginBrowserId" [disabled]="saving()"><option value="">Выберите профиль</option>@for(browser of data()['browser-profiles'];track browser['id']){<option [value]="browser['id']">{{browser['name']}}</option>}</select></label>
+<div class="form-actions"><button type="button" class="primary" [disabled]="saving()||!platformLoginBrowserId" (click)="openPlatformLogin()">{{saving()?'Открываем браузер…':'Открыть сайт для входа'}}</button><button type="button" class="secondary" [disabled]="saving()" (click)="closeActionPanel()">Отмена</button></div>
+} @else {
+<p>Создайте браузерный профиль: в нём будут сохранены входы на площадки.</p>
+<div class="form-actions"><button type="button" class="primary" (click)="platformLogin=null;navigate('browser-profiles');create()">Создать браузерный профиль</button><button type="button" class="secondary" (click)="closeActionPanel()">Отмена</button></div>
+}
+</section>
+}
+@if(panel==='prepare'&&prepareTarget){<section class="editor preparation-panel" aria-labelledby="preparation-heading"><h2 id="preparation-heading">Подготовить отклик</h2><p>{{prepareTarget['title']}} · {{prepareTarget['employer']}}</p><p>Служба проверит страницу, оценит соответствие, подготовит письмо и резюме. Отправка не выполняется. При неподтверждённых требованиях результат останется для вашего решения.</p>
+@if(preparationWorkflows().length){<label>Настройки подготовки<select [ngModel]="preparationWorkflowId" (ngModelChange)="preparationWorkflowId=$event;preparationOutsideAgeLimit=false">@for(workflow of preparationWorkflows();track workflow['id']){<option [value]="workflow['id']">{{workflow['name']}}</option>}</select></label>}
+@else{<p>Нет включённого браузерного workflow для этого профиля и площадки. <a href="#workflows">Настроить workflow</a></p>}
+@if(preparationFreshnessWarning()){<p role="status">{{preparationFreshnessWarning()}}</p>}
+@if(preparationWorkflowId){
+  <label class="checkbox"><input type="checkbox" [(ngModel)]="preparationOutsideAgeLimit" [disabled]="saving()"><span>Подготовить вне лимита возраста</span></label>
+}
+<div class="form-actions"><button type="button" class="primary" [disabled]="saving()||!preparationWorkflowId||(!!preparationFreshnessWarning()&&!preparationOutsideAgeLimit)" (click)="prepareApplication()">{{saving()?'Постановка в очередь…':'Начать подготовку'}}</button><button type="button" class="secondary" [disabled]="saving()" (click)="closeActionPanel()">Отмена</button></div></section>}
+@if(panel==='edit'&&section()==='tasks'){
+  <app-task-schedule-editor [task]="draft" [records]="data()" [busy]="saving()" (saved)="save()" (cancelled)="closeActionPanel()" />
+}@else if(panel==='edit'){
 <form class="editor" #editorForm="ngForm" (ngSubmit)="canSaveEditor(editorForm.valid)&&save()">
 @if(section()==='integrations'&&draft['kind']==='gmail'){<p>Для Gmail выберите профиль и агента разбора писем. После сохранения нажмите «Подключить Google» и разрешите чтение почты. Адрес сервиса задаётся автоматически; площадка поиска работы здесь не нужна.</p>}
 @if(section()==='agents'){<div class="form-actions"><button type="button" class="secondary" (click)="template('Resume')">Шаблон адаптации резюме</button><button type="button" class="secondary" (click)="template('Dossier')">Шаблон извлечения досье</button></div>}
@@ -128,384 +522,21 @@
 @else if(recommendedTaskModels().length){<div class="table-wrap"><table><thead><tr><th>Задача</th><th>Модель</th><th>Reasoning</th><th>Почему</th></tr></thead><tbody>@for(policy of recommendedTaskModels();track policy['operation']){<tr><td>{{policy['title']}}</td><td>{{policy['model']}}</td><td>{{policy['reasoning']}}</td><td>{{policy['why']}}</td></tr>}</tbody></table></div>}
 @else{<p>Для этого этапа выберите модель вручную, отключив подбор по задаче.</p>}
 </fieldset>}
-</div><div class="form-actions"><button type="submit" class="primary" [disabled]="!canSaveEditor(editorForm.valid)">{{saving()?'Сохранение…':'Сохранить'}}</button><button type="button" class="secondary" (click)="editing.set(false)">Отмена</button></div></form>}
-@if(section()==='resumes'){
-<form class="upload" (ngSubmit)="upload()"><h2>Загрузить PDF</h2><p>Используется профиль, выбранный вверху. Максимум — 10 МБ.</p>
-<label>Резюме<select name="resumeId" [(ngModel)]="resumeId"><option value="">Создать новое резюме</option>@for(r of uniqueResumes();track r['id']){@if(r['candidateProfileId']===profileId){<option [value]="r['id']">{{r['name']}} · новая версия</option>}}</select></label>
-<label>Файл<input type="file" accept=".pdf,application/pdf" (change)="chooseFile($event)" required></label><button class="primary" [disabled]="saving()||!file||!profileId">Загрузить версию</button></form>}
-
-@if(section()==='integrations'){<a class="button secondary" href="/api/export/vacancies.csv" download>Скачать вакансии в CSV</a>}
-@if(section()==='applications'&&recordId()){
-<section class="application-view" aria-labelledby="application-view-title">
-<div class="application-view-toolbar"><button type="button" class="text-button" (click)="clearRecord()">К списку откликов</button><button type="button" class="secondary" [disabled]="applicationDetailLoading()||saving()" (click)="loadApplication(recordId())">{{applicationDetailLoading()?'Обновление…':'Обновить состояние'}}</button></div>
-@if(applicationDetailError()){<div class="notice error" role="alert">{{applicationDetailError()}} Последнее полученное состояние не обновлено.</div>}
-@if(applicationDetail();as detail){
-@let application=detail['application'];
-@let ageBlocksPreparation=detail['preparationAgeLimit']&&['Discovered','Evaluating','Drafting','Blocked','Skipped'].includes(application.state);
-<header class="application-view-heading"><div><h2 id="application-view-title" tabindex="-1">{{detail['vacancy'].title}}</h2><p>{{detail['vacancy'].employer}} · {{display('candidateProfileId',application.candidateProfileId)}}</p></div><span class="application-status" [attr.data-state]="application.state">{{display('state',application.state)}}</span></header>
-<p class="application-state-hint">{{applicationStateHint(application.state)}}</p>
-<div class="application-meta"><span>Создано: {{display('createdAt',application.createdAt)}}</span><span>Состояние на {{display('observedAt',detail['observedAt'])}} · обновляется каждые 15 секунд</span></div>
-@if(detail['humanAction'];as handoff){
-  <section class="application-attention" aria-labelledby="human-action-title">
-    <h3 id="human-action-title" tabindex="-1">{{handoff.attempted?'Проверьте результат отклика':'Требуется ваше действие в форме'}}</h3>
-    <p>{{handoff.reason}}</p>
-    <p>На момент паузы заполнено полей: {{handoff.filledFields}}. {{handoff.pdfAttached?'Выбранный PDF был прикреплён.':'Вложение PDF не подтверждено.'}}</p>
-    @if(handoff.live){
-      <p>{{handoff.attempted?'Попытка отправки уже была. JobFlow только проверит подтверждение площадки.':'Выполните запрошенное действие в открытой форме, не нажимая «Отправить». Затем вернитесь в карточку.'}}</p>
-      <div class="form-actions">
-        <button class="primary" type="button" [disabled]="saving()" (click)="openHumanAction(application.id,handoff.token,handoff.browserId)">Открыть вкладку</button>
-        <button class="secondary" type="button" [disabled]="saving()" (click)="continueHumanAction(application.id,handoff.token)">{{handoff.attempted?'Проверить подтверждение':'Я закончил — продолжить'}}</button>
-      </div>
-    }@else if(handoff.live===false){
-      <p>Вкладка закрыта. {{handoff.attempted?'Проверьте историю откликов на площадке. Не отправляйте повторно.':'Содержимое полей не восстановить. Верните отклик в «Ожидает проверки», чтобы подготовить его заново.'}}</p>
-    }@else{<p>Не удалось связаться с браузером. Обновите состояние карточки.</p>}
-  </section>
-}
-@else if(ageBlocksPreparation||detail['attention']){
-  <section class="application-attention" aria-labelledby="application-attention-title">
-    <h3 id="application-attention-title" tabindex="-1">Что мешает подготовке</h3>
-    @if(ageBlocksPreparation){
-      <p>Вакансия опубликована {{detail['vacancy']['publishedAt'] | date:'dd.MM.yyyy'}}. Лимит workflow — {{detail['preparationAgeLimit']}} дн. Для разовой перепроверки выберите «Подготовить отклик» и отметьте «Подготовить вне лимита возраста».</p>
-    }
-    @if(detail['attention']&&!(ageBlocksPreparation&&detail['ageOnlyAttention'])){
-      <p>{{ageBlocksPreparation?'Причина предыдущей остановки: ':''}}{{detail['attention']}}</p>
-    }
-  </section>
-}
-@else if(detail['externalDraftNotice'];as notice){
-  @if(['ReadyForReview','ReadyToSubmit','Blocked'].includes(application.state)){
-    <section class="application-attention" aria-labelledby="external-draft-notice-title">
-      <h3 id="external-draft-notice-title">{{notice.outcome==='Routed'?'Переадресация на площадку':notice.outcome==='Suspicious'?'Внешний сайт не подтверждён':'Внешний отклик не отправлен'}}</h3>
-      <p>{{notice.reason}}</p>
-    </section>
-  }
-}
-<div class="application-controls">
-@if(!applicationStatusEditing){<button type="button" class="secondary" [disabled]="saving()||!detail['allowedTransitions'].length||['Queued','Running'].includes(detail['clarification']?.status)" (click)="beginApplicationStatusChange()">Изменить статус</button>@if(!detail['allowedTransitions'].length){<span class="muted">Для текущего статуса нет доступных переходов.</span>}}
-@for(link of detail['vacancy'].sourceUrls || [detail['vacancy'].url];track link){@if(safeLink(link);as url){<a [href]="url" target="_blank" rel="noopener noreferrer">Вакансия · {{sourceHost(url)}}</a>}}
-@if(canPrepare(application)){<button type="button" class="text-button" [disabled]="saving()" (click)="startPreparation(application)">Подготовить отклик</button>}
-@if(detail['externalDraft']){<button id="review-external-form" type="button" class="text-button" [disabled]="saving()" (click)="reviewExternalDraft(application)">Проверить внешнюю форму</button>}
-@if(application.state==='ReadyToSubmit'&&!application.isTest&&!detail['externalDraft']&&browserDraft?.['id']!==application.id){<button type="button" class="text-button" [disabled]="saving()" (click)="openBrowserDraft(application)">Открыть вакансию для заполнения</button>}
-@if(!application.isTest&&(application.state==='ReadyToSubmit'||application.state==='SubmissionUnknown'||(detail['externalDraft']&&application.state==='ReadyForReview'))){
-  <button type="button" class="text-button" [disabled]="saving()" (click)="recordManualSubmission(application)">Отправлен вручную</button>
-}
-@if(application.state==='ReadyToSubmit'&&application.isTest){<button type="button" class="text-button" [disabled]="saving()" (click)="testSubmit(application)">Проверить тестовую отправку</button>}
-@if(application.state==='Submitting'){<button type="button" class="text-button" [disabled]="saving()" (click)="command('applications/'+application.id+'/mark-unknown')">Зафиксировать неизвестный результат</button>}
-</div>
-@if(browserDraft?.['id']===application.id&&application.state==='ReadyToSubmit'){
-<section class="editor" aria-labelledby="browser-draft-title">
-<h3 id="browser-draft-title" tabindex="-1">Заполнение формы отклика</h3>
-@if(!browserPreview&&browserFilledCount===null){<p>Вакансия открыта в браузере. Откройте саму форму отклика на площадке, не отправляя её, затем вернитесь сюда и нажмите «Проверить открытую форму».</p>}
-@if(browserFilledCount!==null){
-  <p role="status">{{browserFilledCount ? 'Заполнено полей: ' + browserFilledCount + '. Проверьте их в браузере.' : 'Поля не изменились: подходящих пустых полей не оказалось. Проверьте форму в браузере.'}}</p>
-}
-<div class="form-actions"><button class="secondary" [disabled]="saving()" (click)="inspectBrowserDraft()">Проверить открытую форму</button><button class="secondary" (click)="browserDraft=null;browserPreview=null">Закрыть панель</button></div>
-@if(browserPreview;as preview){
-<p>Адрес формы: {{preview['url']}}</p>
-@if(preview['forms'].length){
-<label>Форма<select [(ngModel)]="browserFormIndex"><option [ngValue]="null">Выберите форму</option>@for(form of preview['forms'];track form.index){<option [ngValue]="form.index">{{form.fields.length}} полей · {{form.fields[0].label||browserFieldLabels[form.fields[0].kind]}} ({{form.index+1}})</option>}</select></label>
-@for(form of preview['forms'];track form.index){
-@if(form.index===browserFormIndex){
-<ul>@for(field of form.fields;track field.index){<li>{{browserFieldLabels[field.kind]}} {{field.label}}</li>}</ul>
-}}
-<label>Имя для формы<input [(ngModel)]="browserContactName" maxlength="250"></label>
-<p>Для поля email используется {{preview['contactEmail']||'адрес из профиля'}}. Приложите резюме, проверьте данные и отправьте форму в браузере вручную.</p>
-<div class="form-actions"><button class="primary" [disabled]="saving()||browserFormIndex===null" (click)="fillBrowserDraft()">Заполнить пустые поля</button></div>
-}@else{<p role="status">Поля для заполнения не найдены. Если площадка открыла только описание вакансии, войдите при необходимости и откройте форму в той же вкладке. Затем проверьте ещё раз.</p>}
-}
-</section>
-}
-@if(applicationStatusEditing){<form class="application-status-editor" (ngSubmit)="saveApplicationStatus()"><h3>Изменение статуса</h3><p>Текущий статус: <strong>{{display('state',application.state)}}</strong>. Выберите доступный следующий статус.</p><label>Новый статус<select name="applicationNextState" [(ngModel)]="applicationNextState" required><option value="">Выберите статус</option>@for(next of detail['allowedTransitions'];track next){<option [value]="next" [disabled]="next==='ReadyToSubmit'&&detail['approvalBlockers'].length">{{display('state',next)}}</option>}</select></label>
-@if(detail['approvalBlockers'].length&&detail['allowedTransitions'].includes('ReadyToSubmit')){<p class="muted">Для одобрения: {{detail['approvalBlockers'].join(' ')}}</p>}
-@if(detail['journalApprovalPending']&&detail['allowedTransitions'].includes('ReadyToSubmit')){<p><a href="#integrations">Настроить журнал откликов</a></p>}
-<p class="muted">Статус «Отправлена» фиксируется после подтверждения отправки.</p><div class="form-actions"><button type="submit" class="primary" [disabled]="saving()||!applicationNextState">Сохранить статус</button><button type="button" class="secondary" [disabled]="saving()" (click)="applicationStatusEditing=false;applicationNextState=''">Отмена</button></div></form>}
-@if(applicationVacancyBrief(); as brief){
-  <section class="vacancy-brief" aria-labelledby="vacancy-brief-title">
-    <h3 id="vacancy-brief-title">Кратко о вакансии</h3>
-    <dl>
-      <div><dt>Место работы</dt><dd>{{brief.location || 'Не указано'}}</dd></div>
-      <div><dt>Формат</dt><dd>{{brief.mode || 'Не указан'}}</dd></div>
-      <div><dt>Зарплата</dt><dd>{{brief.salary || 'Не указана'}}</dd></div>
-      @if(brief.level){<div><dt>Уровень</dt><dd>{{brief.level}}</dd></div>}
-    </dl>
-    @if(brief.skills.length){
-      <h4>Технологии и навыки</h4>
-      <ul class="vacancy-skills">@for(skill of brief.skills;track skill){<li>{{skill}}</li>}</ul>
-    }
-    @if(brief.tasks.length){
-      <h4>Чем предстоит заниматься</h4>
-      <ul>@for(task of brief.tasks;track task){<li>{{task}}</li>}</ul>
-    }@else if(brief.overview){<h4>Из описания</h4><p>{{brief.overview}}</p>}
-    @if(brief.requirements.length){
-      <h4>Основные требования</h4>
-      <ul>@for(requirement of brief.requirements;track requirement){<li>{{requirement}}</li>}</ul>
-    }
-  </section>
-}
-<details class="application-clarification" [open]="!!detail['clarification']||!!detail['canClarify']&&applicationClarificationQuestions(detail).length>0"><summary>Уточнение по вакансии</summary>
-<p>Если вакансия, резюме и письмо вас устраивают, отвечать не нужно. Чтобы доработать материалы именно этого отклика, укажите факт или исправление.</p>
-@if(!detail['attention']&&applicationClarificationQuestions(detail).length){<p><strong>Что можно уточнить:</strong></p><ul>@for(question of applicationClarificationQuestions(detail);track $index){<li>{{question}}</li>}</ul>}
-@if(detail['clarification'];as clarification){<p role="status"><strong>{{clarificationStatus(clarification.status)}}</strong> · {{display('submittedAt',clarification.submittedAt)}}</p><details><summary>Переданные уточнения</summary>@for(note of detail['clarificationHistory'];track note.id){<p class="application-copy">{{note.text}}</p>}</details>}
-@if(['Queued','Running'].includes(detail['clarification']?.status)){<p class="muted">Доработка ещё не завершена. Ниже показаны материалы, привязанные к отклику на текущий момент.</p>}
-@if(detail['canClarify']){
-  @let busy = saving()||['Queued','Running'].includes(detail['clarification']?.status);
-  <form (ngSubmit)="submitApplicationClarification()">
-    <label for="application-clarification-text">Ваше уточнение
-      <textarea id="application-clarification-text" name="applicationClarificationText" rows="4" maxlength="6000" required [ngModel]="applicationClarificationText" (ngModelChange)="updateApplicationClarification($event)" [disabled]="busy" placeholder="Например: уточните формулировку о проекте или подтвердите требуемый опыт."></textarea>
-    </label>
-    <label class="checkbox"><input type="checkbox" name="clarificationOutsideAgeLimit" [(ngModel)]="clarificationOutsideAgeLimit" [disabled]="busy"><span>Доработать вне лимита возраста</span></label>
-    <div class="form-actions">
-      <button type="submit" class="primary" [disabled]="busy||!applicationClarificationText.trim()">Передать уточнение</button>
-      <span class="muted">Повторная оценка, доработка документов и проверка. Отправки работодателю не будет.</span>
-    </div>
-  </form>
-}
-@else{<p class="muted">Автоматическая доработка недоступна: требуется связанный workflow и отклик без попытки отправки.</p>}
-</details>
-<div class="application-content">
-<section aria-labelledby="application-letter-title">
-  <div class="application-section-heading">
-    <h3 id="application-letter-title" tabindex="-1">Текущее письмо</h3>
-    <div class="application-letter-actions">
-      @if(application.coverLetter){<button type="button" class="text-button" (click)="copyLetter(application.id, application.coverLetter)">Скопировать</button>}
-      @if(['Drafting','ReadyForReview'].includes(application.state)){<button type="button" class="text-button" [disabled]="saving()" (click)="editLetter(application)">Изменить письмо</button>}
-    </div>
-  </div>
-  @if(application.coverLetter){<div class="application-letter">{{application.coverLetter}}</div>}
-  @else{<p class="muted">Письмо ещё не подготовлено.</p>}
-  <div class="muted" role="status">@if(letterCopyStatus()?.id===application.id){ {{letterCopyStatus()?.text}} }</div>
-</section>
-<section aria-labelledby="application-resume-title"><h3 id="application-resume-title">Резюме этого отклика</h3>@if(detail['resume'];as resume){<p>{{resume.origin==='AgentGenerated'?'Адаптированное резюме':'Исходное резюме'}} · версия {{resume.version}}</p><p class="application-resume-note">{{resume.originalName}}</p>@if(['Blocked','Discovered','Evaluating','Drafting'].includes(application.state)&&resume.origin!=='AgentGenerated'){<p class="muted">Адаптация ещё не завершена. К отклику привязана исходная версия.</p>}<a [href]="'/api/resumes/versions/'+resume.id+'/download'">Скачать этот PDF</a>@if(applicationPdf();as pdf){<details class="application-pdf-preview"><summary>Просмотреть этот PDF</summary><iframe class="application-pdf" [src]="pdf" title="Текущий PDF, привязанный к отклику"></iframe><p class="muted">Если браузер не отображает PDF, скачайте его по ссылке выше.</p></details>}}@else{<p class="muted">Версия резюме недоступна.</p>}</section>
-</div>
-@if(detail['evaluation'];as evaluation){
-  @let assessment=readEvaluation(evaluation);
-  <section class="application-assessment">
-    <h3>{{detail['evaluationIsCurrent']===false?'Предыдущая оценка вакансии':'Последняя оценка вакансии'}}</h3>
-    @if(detail['evaluationIsCurrent']===false){<p class="muted">Новой оценки по текущему состоянию нет.</p>}
-    @else{
-      <p><strong>{{display('evaluationDecision',assessment['evaluationDecision'])}}</strong> · {{display('createdAt',evaluation.createdAt)}}</p>
-      <p class="application-copy">{{assessment['evaluationRationale']}}</p>
-      @for(group of evaluationLists;track group.key){
-        @if(assessment[group.key]?.length){<h4>{{group.label}}</h4><ul>@for(item of assessment[group.key];track $index){<li>{{item}}</li>}</ul>}
-      }
-      @if(assessment['historicalEvaluationNotes']?.length){
-        <details class="application-assessment-notes">
-          <summary>Заметки прежней оценки</summary>
-          <p class="muted">Могут включать условия работодателя и уже известные данные. Отвечать на эти заметки необязательно.</p>
-          <ul>@for(note of assessment['historicalEvaluationNotes'];track $index){<li>{{note}}</li>}</ul>
-        </details>
-      }
-    }
-  </section>
-}
-<section class="application-response"><h3>Ответ работодателя</h3><p>{{responseLabels[application.responseStatus]||application.responseStatus||'Ответ пока не зафиксирован.'}}</p>@if(application.responseStatusAt){<p class="muted">Обновлено источником: {{display('responseStatusAt',application.responseStatusAt)}}</p>}</section>
-@if(detail['history'].length){<details class="application-history"><summary>История изменения отклика</summary><ol>@for(event of detail['history'];track event.id){<li><time>{{display('createdAt',event.createdAt)}}</time><p>{{applicationHistoryText(event)}}</p></li>}</ol></details>}
-}@else if(applicationDetailLoading()){<p role="status">Загружаем текущее состояние отклика…</p>}
-</section>
-}
-@if(current().columns&&!(section()==='applications'&&recordId())){
-@let isCatalogue=section()==='vacancies';
-@let isQueue=section()==='applications';
-@if(isCatalogue||isQueue){
-  @if(isQueue){
-    <div class="queue-switch" role="group" aria-label="Очереди откликов">
-      @for(group of applicationQueues();track group.label){
-        <button type="button" [attr.aria-pressed]="selectedQueue()===group.key" (click)="selectQueue(group.key)">{{group.label}} <b>{{group.count}}</b></button>
-      }
-    </div>
-  }
-  <div class="job-tools">
-    <label class="job-search"><span class="sr-only">Поиск по названию или работодателю</span><input type="search" placeholder="Название или работодатель" [ngModel]="query()" (ngModelChange)="query.set($event)"></label>
-    @if(isCatalogue){
-      <details #evaluationMenu class="state-filter" (keydown.escape)="evaluationMenu.open=false; evaluationSummary.focus()">
-        <summary #evaluationSummary><span class="sr-only">Фильтр оценок: </span>{{vacancyEvaluationFilterLabel()}}</summary>
-        <div class="state-menu" role="group" aria-label="Оценки вакансий">
-          @for(value of vacancyEvaluationOptions;track value){
-            <label class="checkbox"><input #option type="checkbox" [checked]="vacancyEvaluationFilter().includes(value)" (change)="toggleVacancyEvaluation(value,option.checked)">{{vacancyEvaluationLabels[value]}}</label>
-          }
-          @if(vacancyEvaluationFilter().length){<button type="button" class="text-button" (click)="vacancyEvaluationFilter.set([])">Сбросить оценки</button>}
-        </div>
-      </details>
-      <label><span class="sr-only">Статус обработки</span><select [ngModel]="vacancyStatusFilter()" (ngModelChange)="vacancyStatusFilter.set($event)">@for(value of vacancyStatusOptions;track value){<option [value]="value">{{applicationStatusLabels[value]}}</option>}</select></label>
-      <label class="checkbox"><input type="checkbox" [ngModel]="vacancyArchive()" (ngModelChange)="vacancyArchive.set($event)">Архив</label>
-    }@else{
-      <details class="state-filter"><summary>{{applicationStatusFilterLabel()}}</summary>
-        <div class="state-menu" role="group" aria-label="Фильтр по статусам">
-          @for(value of applicationStatusOptions;track value){<label class="checkbox"><input #check type="checkbox" [checked]="applicationStatusFilter().includes(value)" (change)="toggleApplicationStatus(value,check.checked)">{{applicationStatusLabels[value]}}</label>}
-          @if(hasApplicationFilter()){<button type="button" class="text-button" (click)="applicationStatusFilter.set([])">Сбросить статусы</button>}
-        </div>
-      </details>
-      <label><span class="sr-only">Сортировка откликов</span><select [ngModel]="applicationSort()" (ngModelChange)="applicationSort.set($event)">
-        <option value="newest">Сначала новые</option><option value="status-asc">По статусу: А–Я</option><option value="status-desc">По статусу: Я–А</option>
-      </select></label>
-    }
-    <span class="job-count" aria-live="polite">Найдено: {{rows().length}}</span>
-  </div>
-}@else{
-  <div class="list-heading"><h2>Записи @if(data()[section()]){<span class="count">{{rows().length}}</span>}</h2><label class="search"><span class="sr-only">Поиск записей</span><input type="search" placeholder="Поиск по записям" [ngModel]="query()" (ngModelChange)="query.set($event)"></label></div>
-}
-@if(section()==='tasks'&&selectedVisibleTasks().length){
-  <div class="form-actions task-selection">
-    <button type="button" class="secondary danger" [disabled]="saving()" (click)="removeTasks(selectedVisibleTasks())">Удалить выбранные ({{selectedVisibleTasks().length}})</button>
-    <button type="button" class="text-button" (click)="selectVisibleTasks(false)">Снять выбор</button>
-  </div>
-}
-@if(rows().length){
-@if(isCatalogue){
-  <div class="job-catalogue">
-    <div class="catalogue-heading" aria-hidden="true"><span>Должность и работодатель</span><span>Источник</span><span>Соответствие</span><span>Дата</span></div>
-    @for(row of rows();track row['id']){
-      <details class="vacancy-entry" [open]="recordId()===row['id']">
-        <summary>
-          <span class="job-identity"><strong>{{row['title']}}</strong><small>{{row['employer']||'Работодатель не указан'}}@if(row['location']){ · {{row['location']}}}@if(row['workMode']){ · {{row['workMode']}}}@if(row['salaryMax']){ · до {{row['salaryMax']}} {{row['currency']}}}@if(row['availability']==='Closed'){ · Закрыта у источника}</small></span>
-          <span class="job-source">{{row['url']?sourceHost(row['url']):display('jobPlatformId',row['jobPlatformId'])}}@if(row['sourceUrls']?.length>1){ <small>+{{row['sourceUrls'].length-1}}</small>}</span>
-          <span class="verdict" [attr.data-verdict]="row['evaluationDecision']">{{display('evaluationDecision',row['evaluationDecision'])}}</span>
-          <span class="job-date">{{(row['publishedAt']||row['createdAt']) | date:'dd.MM.yyyy'}}<small>{{row['publishedAt']?'публикация':'добавлена'}}</small></span>
-        </summary>
-        <div class="vacancy-sheet">
-          <div><h3>О вакансии</h3>
-            @if(row['requiredSkills']){<p>{{row['requiredSkills']}}</p>}
-            <p class="posting-description">{{row['description']||'Описание не загружено.'}}</p>
-            @for(link of row['sourceUrls']?.length?row['sourceUrls']:[row['url']];track link){@if(safeLink(link);as url){<a class="posting-source" [href]="url" target="_blank" rel="noopener noreferrer">{{sourceHost(url)}}</a>}}
-            @if(row['externalId']){<small class="external-ref">ID источника: {{row['externalId']}}</small>}
-          </div>
-          <div><h3>Оценка для профиля</h3><p>{{row['evaluationRationale']||(row['evaluationDecision']==='Unevaluated'?'Для этого профиля оценки пока нет.':display('evaluationDecision',row['evaluationDecision']))}}</p>
-            @if(row['candidateQuestions']?.length){<ul>@for(question of row['candidateQuestions'];track $index){<li>{{question}}</li>}</ul>}
-            <p>Обработка: <strong>{{applicationStatusLabels[row['applicationStatus']]}}</strong></p>
-            <div class="catalogue-actions">
-              @if(row['applicationId']){<a [href]="recordLink('applications',row['applicationId'])">Открыть отклик</a>}
-              @if(canPrepare(row)){<button class="secondary" [disabled]="saving()" (click)="startPreparation(row)">Подготовить отклик</button>}
-              @if(latestEvaluation(row)){<button class="text-button" (click)="showEvaluation(row)">Открыть оценку</button>}
-              @if(!row['isArchived']){<button class="text-button" [disabled]="saving()||!profileId" (click)="evaluate(row,!!latestEvaluation(row))">{{latestEvaluation(row)?'Переоценить':'Оценить'}} по правилам</button>
-                <button class="text-button danger" [disabled]="saving()" (click)="removeVacancy(row)">Удалить из поиска</button>
-              }@else{<button class="secondary" [disabled]="saving()" (click)="restoreVacancy(row)">Восстановить</button>}
-            </div>
-          </div>
-        </div>
-      </details>
-    }
-  </div>
-}@else if(isQueue){
-  <div class="application-list-table job-queue"><table><thead><tr><th>Вакансия</th><th>Состояние отклика</th><th>Создан</th><th>Следующий шаг</th></tr></thead><tbody>
-    @for(row of rows();track row['id']){
-      @let vacancy=vacanciesById().get(row['vacancyId']);
-      <tr><td class="job-identity"><strong>{{vacancy?.['title']||'Вакансия недоступна'}}</strong><small>{{vacancy?.['employer']}}@if(!profileId){ · {{display('candidateProfileId',row['candidateProfileId'])}}}@if(row['isTest']){ · Тестовый отклик}</small></td>
-        <td><span class="application-status" [attr.data-state]="row['state']">{{display('state',row['state'])}}</span>
-          @if(row['responseStatus']){<small>{{responseLabels[row['responseStatus']]||row['responseStatus']}} @if(row['responseStatusAt']){ · {{row['responseStatusAt'] | date:'dd.MM.yyyy'}}}</small>}
-        </td>
-        <td class="queue-date"><time [attr.datetime]="row['createdAt']" [title]="display('createdAt',row['createdAt'])">{{row['createdAt'] | date:'dd.MM.yyyy'}}</time></td>
-        <td><a class="queue-action" [href]="recordLink('applications',row['id'])">{{nextAction[row['state']]||'Открыть отклик'}}</a></td>
-      </tr>
-    }
-  </tbody></table></div>
-}@else{<div class="table-wrap" [class.notifications-table]="section()==='notifications'"><table><thead><tr>@if(section()==='tasks'){<th class="task-select"><input #allTasks type="checkbox" aria-label="Выбрать все доступные задания в списке" [disabled]="!removableTasks().length" [checked]="removableTasks().length>0&&selectedVisibleTasks().length===removableTasks().length" [indeterminate]="selectedVisibleTasks().length>0&&selectedVisibleTasks().length<removableTasks().length" (change)="selectVisibleTasks(allTasks.checked)"></th>}@for(col of listColumns();track col){<th>{{columnLabel(col)}}</th>}<th aria-label="Действия"></th></tr></thead><tbody>
-@for(row of rows();track row['versionId']||row['id']||row['name']){<tr>
-@if(section()==='tasks'){<td class="task-select"><input #taskCheck type="checkbox" [attr.aria-label]="'Выбрать задание: '+row['name']" [disabled]="!!row['leaseUntil']" [checked]="!row['leaseUntil']&&selectedTasks().has(row['id'])" (change)="selectTask(row['id'],taskCheck.checked)"></td>}
-@for(col of listColumns();track col){<td [attr.data-label]="columnLabel(col)" [class.state]="col==='state'||col==='status'||col==='evaluationDecision'" [class.evaluation-reason]="col==='evaluationRationale'">
-@if(section()==='tasks'&&col==='scheduleSummary'){ {{scheduleDescription(row)}} }
-@else if(section()==='tasks'&&col==='kind'){ {{taskKinds[row[col]]||row[col]}} }
-@else if(section()==='tasks'&&col==='nextRunAt'&&!row['enabled']&&!row['runRequested']){ — }
-@else if(col==='url'&&safeLink(row[col]);as url){<a [href]="url" target="_blank" rel="noopener noreferrer">{{row[col]}}</a>}
-@else if(col==='vacancyId'&&vacancyUrl(row);as url){<a [href]="url" target="_blank" rel="noopener noreferrer">{{display(col,row[col])}}</a>}
-@else if(col==='browserMode'){ {{browserModeLabels[row[col]]||'Не запущен'}} }
-@else if(col==='vacancySource'){ {{vacancySourceLabels[row[col]]||vacancySourceLabels['search']}} }
-@else if(col==='applicationStatus'){ {{applicationStatusLabels[row[col]]||row[col]}} }
-@else if(section()==='notifications'&&col==='kind'){<span class="notification-kind" [attr.data-kind]="row['kind']">{{notificationKindLabel(row['kind'])}}</span>}
-@else if(section()==='notifications'&&col==='title'){<strong>{{row[col]}}</strong>
-  @if(notificationActions().get(row['id']);as action){<div><a class="notification-action" [href]="action.href">{{action.label}}</a></div>}
-}
-@else if(section()==='feedback'&&col==='subject'&&recordId()===row['id']&&routeAction()==='message'){<strong>{{row[col]}}</strong><p class="notification-message">{{row['body']}}</p>}
-@else if(section()==='notifications'&&col==='message'){<p class="notification-message">{{row[col]}}</p>@if(row['rawMessage']&&row['rawMessage']!==row[col]){<details class="notification-details"><summary>Подробности проверки</summary><p>{{row['rawMessage']}}</p></details>}}
-@else if(['error','attentionDetails'].includes(col)&&row[col]){<details class="notification-details"><summary>{{col==='error'?'Технические подробности':'Что нужно уточнить'}}</summary><p>{{row[col]}}</p></details>}
-@else{ {{col==='jobPlatformIds'?selectedPlatforms(row).map(platformName).join(', '):display(col,row[col])}} }
-</td>}
-<td class="actions" data-label="Действия"><div class="row-actions">
-@if(section()==='workflow-runs'){<details class="run-details" [open]="recordId()===row['id']&&routeAction()==='details'"><summary>Подробности</summary><dl>@for(key of runDetailColumns();track key){<dt>{{columnLabel(key)}}</dt><dd>{{display(key,row[key])}}</dd>}</dl></details>}
-@if(cliDiagnosticUrl(row);as diagnostic){<a [href]="diagnostic" target="_blank" rel="noopener noreferrer">Ошибка CLI</a>}
-@if(section()!=='notifications'){@if(diagnosticUrl(row);as diagnostic){<a [href]="diagnostic+'/screen'" target="_blank" rel="noopener noreferrer">Снимок страницы</a><a [href]="diagnostic" target="_blank" rel="noopener noreferrer">Диагностика</a>}}
-@if(section()==='services'){<button class="text-button" [disabled]="saving()" (click)="command('services/'+row['role']+'/start')">Запустить</button><button class="text-button" [disabled]="saving()" (click)="command('services/'+row['role']+'/pause')">Пауза</button><button class="text-button" [disabled]="saving()" (click)="command('services/'+row['role']+'/stop')">Остановить</button>}
-@if(section()==='notifications'){
-@if(row['vacancyId']){<a [href]="recordLink('vacancies',row['vacancyId'])">Карточка вакансии</a>}
-@if(row['evaluationId']){<a [href]="recordLink('evaluations',row['evaluationId'])">Оценка и уточнения</a>}
-@if(row['applicationId']){<a [href]="recordLink('applications',row['applicationId'])">Открыть отклик</a>}
-@if(row['workflowRunId']){<a [href]="recordLink('workflow-runs',row['workflowRunId'])">Результат запуска</a>}
-@if(canPrepare(row)){<button type="button" class="text-button" [disabled]="saving()" (click)="startPreparation(row)">Подготовить отклик</button>}
-@if(safeLink(row['url'])){<a [href]="row['url']" target="_blank" rel="noopener noreferrer">Вакансия на площадке</a>}
-<button class="text-button" [disabled]="saving()||row['readAt']" (click)="command('notifications/'+row['id']+'/read')">{{row['readAt']?'Прочитано':'Отметить прочитанным'}}</button>
-@if(diagnosticUrl(row);as diagnostic){<a [href]="diagnostic+'/screen'" target="_blank" rel="noopener noreferrer">Снимок страницы</a><a [href]="diagnostic" target="_blank" rel="noopener noreferrer">Диагностика</a>}}
-@if(section()==='evaluations'&&canPrepare(row)){<button type="button" class="text-button" [disabled]="saving()" (click)="startPreparation(row)">Подготовить отклик</button>}
-@if(section()==='resumes'&&row['origin']!=='AgentGenerated'){<button class="text-button" (click)="dossierVersion=row;dossierAgentId=''">Извлечь досье агентом</button>}
-@if(section()==='generated-resumes'){<a [href]="'/api/resumes/versions/'+row['versionId']+'/download'">Скачать PDF</a><a [href]="'/api/resumes/versions/'+row['sourceResumeVersionId']+'/download'">Исходный PDF</a><button class="text-button" (click)="result.set(row['adaptationJson'])">Факты адаптации</button><button class="text-button" (click)="navigate('executions');query.set(row['agentExecutionId'])">Вызов агента</button>@if(vacancyUrl(row)){<a [href]="vacancyUrl(row)" target="_blank" rel="noopener noreferrer">Открыть вакансию</a>}}
-@if(section()==='dossier-proposals'){<button class="text-button" (click)="result.set(row['profileJson'])">Просмотреть предложение</button><button class="text-button" [disabled]="saving()||row['confirmedAt']" (click)="confirmDossier(row)">Подтвердить досье</button>}
-@if(section()==='integrations'){
- @if(row['kind']==='csv'){<button class="text-button" (click)="importIntegration=row;csvText=''">Импорт CSV</button>}
- @else{<button class="text-button" [disabled]="saving()||!row['enabled']" (click)="command('integrations/'+row['id']+'/pull')">Прочитать источник</button><button class="text-button" (click)="secretConnection=row;secretJson='{}'">Секреты</button>}
- @if(row['kind']==='csv'||row['kind']==='google-sheets'){
-   @if(row['journalApprovalPending']){<button type="button" class="text-button" [disabled]="saving()" (click)="declareNoPriorJournal(row)">Старого журнала нет</button>}
-   @else if(!row['importConfirmed']){<span>Старого журнала нет</span>}
- }
-}
-@if(section()==='integrations'&&['google-sheets','gmail'].includes(row['kind'])){<button class="text-button" [disabled]="saving()" (click)="connectGoogle(row)">Подключить Google</button>}
-@if(section()==='integrations'&&row['kind']==='google-sheets'){<button class="text-button" [disabled]="saving()||!row['enabled']" (click)="openSheetExport(row)">Экспорт в Sheets</button>}
-@if(section()==='imports'){<button class="text-button" (click)="result.set(row['rowsJson'])">Просмотр строк</button><button class="text-button" [disabled]="saving()||row['status']!=='Preview'" (click)="command('imports/'+row['id']+'/confirm')">Подтвердить импорт</button>}
-@if(section()==='feedback'){<button class="text-button" (click)="feedbackEvent=row;feedbackApplicationId=''">Связать с откликом</button><button class="text-button" (click)="result.set(row['body'])">Прочитать</button><button class="text-button" [disabled]="saving()||!row['needsAction']" (click)="command('feedback/'+row['id']+'/acknowledge')">Отметить обработанным</button>}
-@if(section()==='mcp'){<button class="text-button" [disabled]="saving()||!row['enabled']" (click)="command('mcp/'+row['id']+'/discover')">Проверить инструменты</button><button class="text-button" (click)="secretConnection=row;secretJson='{}'">Секреты</button>}
-@if(section()==='workflows'){<button class="text-button" [disabled]="saving()||!row['enabled']" (click)="command('workflows/'+row['id']+'/run')">Запустить workflow</button>}
-@if(section()==='workflows'&&row['executionMode']==='browser'&&row['browserProfileId']){<button class="text-button" [disabled]="saving()" (click)="showWorkflowBrowser(row)">Открыть браузер для входа</button>}
-@if(section()==='evaluations'){
-<details class="evaluation-details"><summary>Подробности оценки</summary><dl>
-@for(group of evaluationLists;track group.key){<dt>{{group.label}}</dt><dd>
-@if(row[group.key]?.length){<ul>@for(item of row[group.key];track $index){<li>{{item}}</li>}</ul>}
-@else{Не указано.}
-</dd>}
-</dl>
-@if(row['candidateQuestions']?.length){<p><strong>Вопросы к кандидату</strong></p><ul>@for(question of row['candidateQuestions'];track $index){<li>{{question}}</li>}</ul>}
-@if(row['historicalEvaluationNotes']?.length){<p><strong>Заметки прежней оценки</strong></p><ul>@for(note of row['historicalEvaluationNotes'];track $index){<li>{{note}}</li>}</ul>}
-</details>
-}
-@if(['profiles','profile-answers','agents','providers','workflows','mcp','integrations','tasks','accounts','platforms'].includes(section())){<button class="text-button" [disabled]="saving()" (click)="edit(row)">Изменить</button>}
-@if(section()==='profile-answers'){<button class="text-button danger" [disabled]="saving()" (click)="removeProfileAnswer(row)">Удалить</button>}
-@if(section()==='platforms'&&row['adapter']!=='test-form'&&safeLink(row['url'])){<button type="button" class="text-button" [disabled]="saving()||loading()" [attr.aria-label]="'Авторизоваться на площадке '+row['name']" (click)="authorizePlatform(row)">{{platformLoginOpeningId===row['id']?'Открываем браузер…':'Авторизоваться'}}</button>}
-@if(section()==='agents'){<button class="text-button" (click)="copy(row)">Копировать</button><button class="text-button" (click)="activeAgent=row;agentInput=''" [disabled]="!row['enabled']">Запустить</button>}
-@if(section()==='providers'){<button class="text-button" [disabled]="saving()||!row['enabled']" (click)="command('providers/'+row['id']+'/test')">Проверить</button>}
-@if(section()==='resumes'){<button class="text-button" [disabled]="saving()||row['isPrimary']" (click)="command('resumes/'+row['id']+'/primary')">Сделать основным</button><a [href]="'/api/resumes/versions/'+row['versionId']+'/download'">Скачать</a>}
-@if(section()==='platforms'&&['headhunter','greenhouse'].includes(row['adapter'])){<button class="text-button" [disabled]="saving()" (click)="command('platforms/'+row['id']+'/discover')">Найти вакансии</button>}
-@if(section()==='platforms'&&row['adapter']==='test-form'){<button class="text-button" [disabled]="saving()" (click)="command('platforms/'+row['id']+'/discover')">Извлечь тестовую вакансию</button>}
-@if(section()==='tasks'){<button class="text-button" [disabled]="saving()" (click)="command('tasks/'+row['id']+'/run')">Запустить</button><button class="text-button" [disabled]="saving()" (click)="command('tasks/'+row['id']+(row['enabled']?'/pause':'/resume'))">{{row['enabled']?'Пауза':'Включить'}}</button><button class="text-button" [disabled]="saving()" (click)="command('tasks/'+row['id']+'/stop')">Остановить</button><button type="button" class="text-button danger" [disabled]="saving()||!!row['leaseUntil']" (click)="removeTasks([row])">Удалить</button>}
-@if(section()==='browser-profiles'){<button class="text-button" [disabled]="saving()" (click)="command('browser-profiles/'+row['id']+(row['busy']?'/close':'/open'))">{{row['busy']?'Закрыть':'Авторизоваться'}}</button><button class="text-button danger" [disabled]="saving()||row['busy']" (click)="removeBrowser(row)">Удалить</button>}
-@if(section()==='browser-profiles'){<button class="text-button" [disabled]="saving()" (click)="showRemoteBrowser(row['id'])">Управлять браузером</button>}
-</div></td></tr>}</tbody></table></div>}}
-@else if(!data()[section()]){
-  <div class="empty" role="status">{{loading() ? 'Загружаем записи…' : 'Данные раздела не получены.'}}</div>
-}
-@else if(recordId()){
-  <div class="empty"><h2>Связанная запись не найдена</h2><button type="button" class="secondary" (click)="clearRecord()">Вернуться к списку</button></div>
-}
-@else if(isQueue && selectedQueue()!=='all' && !hasApplicationFilter() && !query()){
-  <div class="empty"><h2>{{selectedQueue()==='replies'?'Ответов работодателей пока нет':'Нет откликов, где нужно ваше действие'}}</h2>
-    <button type="button" class="secondary" (click)="selectQueue('all')">Показать все отклики</button>
-  </div>
-}
-@else if(hasApplicationFilter()){
-  <div class="empty"><h2>{{query()?'Совпадений нет':'Нет откликов с выбранными статусами'}}</h2>
-    <button type="button" class="secondary" (click)="applicationStatusFilter.set([])">Сбросить фильтр статусов</button>
-  </div>
-}
-@else{<div class="empty"><h2>{{query()||hasVacancyFilters()?'Совпадений нет':section()==='vacancies'&&vacancyArchive()?'Архив пуст':'Здесь пока нет записей'}}</h2><p>{{hasVacancyFilters()?'Измените фильтры статуса и оценки или поисковый запрос.':query()?'Попробуйте другой запрос.':section()==='vacancies'&&vacancyArchive()?'Здесь будут вакансии, удалённые из поиска. Их можно восстановить вместе с сохранённой историей.':'Данные появятся после настройки или первого запуска. Демонстрационные записи не добавляются автоматически.'}}</p></div>}}
-@if(googleConnection&&section()==='integrations'){
+</div><div class="form-actions"><button type="submit" class="primary" [disabled]="!canSaveEditor(editorForm.valid)">{{saving()?'Сохранение…':'Сохранить'}}</button><button type="button" class="secondary" (click)="closeActionPanel()">Отмена</button></div></form>}
+@if(panel==='google'&&googleConnection&&section()==='integrations'){
 <section class="editor" aria-labelledby="google-connection-title"><h2 id="google-connection-title">Подключение Google: {{googleConnection['name']}}</h2>
 <p>Google требует входа через обычный браузер. Текущий OAuth-клиент типа Desktop app возвращает результат на компьютер, где работает JobFlow.</p>
 <ol><li>На компьютере с JobFlow откройте в обычном Chrome, Edge или Firefox адрес <a href="http://127.0.0.1:5271/#integrations" target="_blank" rel="noopener noreferrer">http://127.0.0.1:5271/#integrations</a>.</li><li>У нужной интеграции нажмите «Подключить Google» и подтвердите доступ.</li><li>Вернитесь сюда и обновите список. После входа мониторинг работает в фоне, браузер можно закрыть.</li></ol>
 <p>Если открыть ссылку на другом компьютере, localhost укажет на него, а не на сервер JobFlow.</p>
-<div class="form-actions"><button type="button" class="secondary" [disabled]="loading()" (click)="refresh()">Обновить список</button><button type="button" class="secondary" (click)="googleConnection=null">Закрыть</button></div></section>
+<div class="form-actions"><button type="button" class="secondary" [disabled]="loading()" (click)="checkGoogleConnection()">{{loading()?'Обновляем…':'Обновить список'}}</button><button type="button" class="secondary" (click)="closeActionPanel()">Закрыть</button></div></section>
 }
-@if(activeAgent){<section class="editor"><h2>Запустить: {{activeAgent['name']}}</h2><p>Данные будут переданы провайдеру. Не включайте лишние персональные сведения.</p><label>Входные данные<textarea [(ngModel)]="agentInput" rows="5"></textarea></label><div class="form-actions"><button class="primary" (click)="execute()" [disabled]="saving()">{{saving()?'Выполняется…':'Передать данные и запустить'}}</button><button class="secondary" (click)="activeAgent=null">Закрыть</button></div></section>}
-@if(remoteBrowserId){
-<section class="editor remote-browser" aria-labelledby="remote-browser-heading"><h2 id="remote-browser-heading" tabindex="-1">{{pinnedHandoff?'Сохранённая форма отклика':remotePlatformName?'Вход на '+remotePlatformName:'Вход в площадки через браузерный профиль'}}</h2>
+@if(panel==='agent'&&activeAgent){<section class="editor"><h2>Запустить: {{activeAgent['name']}}</h2><p>Данные будут переданы провайдеру. Не включайте лишние персональные сведения.</p><label>Входные данные<textarea [(ngModel)]="agentInput" rows="5"></textarea></label><div class="form-actions"><button class="primary" (click)="execute()" [disabled]="saving()">{{saving()?'Выполняется…':'Передать данные и запустить'}}</button><button class="secondary" (click)="closeActionPanel()">Закрыть</button></div></section>}
+@if(panel==='browser'&&remoteBrowserId){
+<section class="editor remote-browser" aria-labelledby="remote-browser-heading"><h2 id="remote-browser-heading" tabindex="-1">{{pinnedHandoff||remoteManualSubmission?remotePlatformName:remotePlatformName?'Вход на '+remotePlatformName:'Вход в площадки через браузерный профиль'}}</h2>
 @if(remotePlatformName){<p>Браузерный профиль: <strong>{{display('browserProfileId',remoteBrowserId)}}</strong></p>}
 @if(pinnedHandoff){<p>Выполните действие на экране ниже. Не нажимайте кнопку отправки работодателю.</p>}
+@else if(remoteManualSubmission){<p>Проверьте форму и отправьте её вручную. Затем вернитесь к отклику и отметьте отправку.</p>}
 @else{<p>Откройте площадку, нажмите на поле в изображении и введите данные. Авторизация сохранится в этом профиле для агента.</p>}
-@if(remoteBusy){<p role="status">Выполняется действие в браузере… Экран обновляется автоматически.</p>}
 @if(remoteError){<div class="notice error" role="alert">{{remoteError}}{{remoteScreen?' Последний полученный кадр сохранён.':''}}</div>}
 <button type="button" class="secondary" [disabled]="remoteUpdating" (click)="updateRemoteBrowser()">{{remoteUpdating?'Обновление экрана…':'Обновить экран'}}</button>
 @if(!remoteScreen){<p role="status">{{remoteImageLoading?'Получаю изображение браузера…':'Изображение браузера пока не получено. Нажмите «Обновить экран».'}}</p>}
@@ -517,13 +548,13 @@
 </div>
 <div class="remote-address"><label>Текст для выбранного поля<input [type]="remoteHidden?'password':'text'" autocomplete="off" [(ngModel)]="remoteText" placeholder="Можно вставить логин или пароль" (keydown.enter)="sendRemoteText()"></label><button class="secondary" [disabled]="remoteBusy||!remoteText" (click)="sendRemoteText()">Ввести текст</button></div>
 <label class="checkbox"><input type="checkbox" [(ngModel)]="remoteHidden">Скрывать вводимый текст</label>
-<div class="form-actions"><button class="secondary" (click)="remoteControl('key','Tab')">Tab</button><button class="secondary" (click)="remoteControl('key','Enter')">Enter</button><button class="secondary" (click)="remoteControl('key','Backspace')">Стереть</button><button class="secondary" (click)="remoteControl('scroll','',0,-550)">Прокрутить вверх</button><button class="secondary" (click)="remoteControl('scroll','',0,550)">Прокрутить вниз</button><button class="secondary" (click)="closeRemoteBrowser()">Завершить просмотр</button></div>
+<div class="form-actions"><button class="secondary" (click)="remoteControl('key','Tab')">Tab</button><button class="secondary" (click)="remoteControl('key','Enter')">Enter</button><button class="secondary" (click)="remoteControl('key','Backspace')">Стереть</button><button class="secondary" (click)="remoteControl('scroll','',0,-550)">Прокрутить вверх</button><button class="secondary" (click)="remoteControl('scroll','',0,550)">Прокрутить вниз</button><button class="secondary" (click)="closeActionPanel()">Завершить просмотр</button></div>
 </section>
 }
-@if(draftApplication){<section class="editor" id="application-letter-editor"><h2>Проверить письмо</h2><p>Проверьте факты и требования перед одобрением. AI-черновик не подтверждает опыт.</p><label>Текст письма<textarea [(ngModel)]="draftLetter" rows="12"></textarea></label><div class="form-actions"><button class="primary" [disabled]="saving()" (click)="saveLetter()">Сохранить письмо</button><button class="secondary" (click)="draftApplication=null">Закрыть</button></div></section>}
-@if(secretConnection){<section class="editor"><h2>Секреты: {{secretConnection['name']}}</h2><p>JSON-объект переменных окружения для stdio или HTTP-заголовков. Существующие значения не показываются. Сохранение заменит набор целиком.</p><label>Значения<textarea [(ngModel)]="secretJson" autocomplete="off" rows="5"></textarea></label><div class="form-actions"><button class="primary" [disabled]="saving()" (click)="saveSecrets()">Сохранить секреты</button><button class="secondary" (click)="secretConnection=null;secretJson='{}'">Отмена</button></div></section>}
-@if(importIntegration){<section class="editor"><h2>Импорт: {{importIntegration['name']}}</h2><p>Загрузите CSV или вставьте текст. Предварительный просмотр не создаёт вакансий. Подтверждение — в разделе «Импорт журналов».</p><label>Файл CSV<input type="file" accept=".csv,text/csv" (change)="selectCsv($event)"></label><label>Содержимое CSV<textarea [(ngModel)]="csvText" rows="8"></textarea></label><div class="form-actions"><button class="primary" [disabled]="saving()||!csvText" (click)="previewImport()">Предварительный просмотр</button><button class="secondary" (click)="importIntegration=null;csvText=''">Закрыть</button></div></section>}
-@if(externalReviewApplication){
+@if(panel==='letter'&&draftApplication){<section class="editor" id="application-letter-editor"><h2>Проверить письмо</h2><p>Проверьте факты и требования перед одобрением. AI-черновик не подтверждает опыт.</p><label>Текст письма<textarea [(ngModel)]="draftLetter" rows="12"></textarea></label><div class="form-actions"><button class="primary" [disabled]="saving()" (click)="saveLetter()">Сохранить письмо</button><button class="secondary" (click)="closeActionPanel()">Закрыть</button></div></section>}
+@if(panel==='secrets'&&secretConnection){<section class="editor"><h2>Секреты: {{secretConnection['name']}}</h2><p>JSON-объект переменных окружения для stdio или HTTP-заголовков. Существующие значения не показываются. Сохранение заменит набор целиком.</p><label>Значения<textarea [(ngModel)]="secretJson" autocomplete="off" rows="5"></textarea></label><div class="form-actions"><button class="primary" [disabled]="saving()" (click)="saveSecrets()">Сохранить секреты</button><button class="secondary" (click)="closeActionPanel()">Отмена</button></div></section>}
+@if(panel==='csv'&&importIntegration){<section class="editor"><h2>Импорт: {{importIntegration['name']}}</h2><p>Загрузите CSV или вставьте текст. Предварительный просмотр не создаёт вакансий. Подтверждение — в разделе «Импорт журналов».</p><label>Файл CSV<input type="file" accept=".csv,text/csv" (change)="selectCsv($event)"></label><label>Содержимое CSV<textarea [(ngModel)]="csvText" rows="8"></textarea></label><div class="form-actions"><button class="primary" [disabled]="saving()||!csvText" (click)="previewImport()">Предварительный просмотр</button><button class="secondary" (click)="closeActionPanel()">Закрыть</button></div></section>}
+@if(panel==='external'&&externalReviewApplication){
 <section class="editor external-review" aria-labelledby="external-review-heading">
 <h2 id="external-review-heading">Проверка внешнего отклика</h2>
 @if(externalReview;as review){
@@ -541,13 +572,13 @@
 @if(!review['live']){<p role="status">Заполненная вкладка закрыта. Снимок и поля сохранены; откройте сайт через браузерный профиль и заполните форму заново.</p>}
 <div class="form-actions">
 @if(report.verified&&['ReadyForReview','ReadyToSubmit'].includes(externalReviewApplication['state'])){<button class="primary" [disabled]="saving()||!review['live']" (click)="takeOverExternalDraft()">Проверил — продолжить вручную</button>}
-<button class="secondary" (click)="externalReview=null;externalReviewApplication=null">Закрыть проверку</button>
+<button class="secondary" (click)="closeActionPanel()">Закрыть проверку</button>
 </div>
-}@else{<p role="status">{{saving()?'Загружаем сохранённую форму…':'Не удалось открыть проверку. Повторите загрузку.'}}</p><button class="secondary" (click)="externalReviewApplication=null">Закрыть проверку</button>}
+}@else if(!saving()){<div class="form-actions"><button type="button" class="secondary" (click)="reviewExternalDraft(externalReviewApplication)">Повторить загрузку</button><button type="button" class="secondary" (click)="closeActionPanel()">Закрыть проверку</button></div>}
 </section>
 }
-@if(feedbackEvent){<section class="editor"><h2>Связать сообщение с откликом</h2><p>{{feedbackEvent['subject']}}</p><label>Отправленный отклик<select [(ngModel)]="feedbackApplicationId"><option value="">Выберите…</option>@for(a of feedbackApplications();track a['id']){<option [value]="a['id']">{{display('vacancyId',a['vacancyId'])}}</option>}</select></label><div class="form-actions"><button class="primary" [disabled]="saving()||!feedbackApplicationId" (click)="linkFeedback()">Подтвердить связь</button><button class="secondary" (click)="feedbackEvent=null">Закрыть</button></div></section>}
-@if(sheetIntegration){
+@if(panel==='feedback'&&feedbackEvent){<section class="editor"><h2>Связать сообщение с откликом</h2><p>{{feedbackEvent['subject']}}</p><label>Отправленный отклик<select [(ngModel)]="feedbackApplicationId"><option value="">Выберите…</option>@for(a of feedbackApplications();track a['id']){<option [value]="a['id']">{{display('vacancyId',a['vacancyId'])}}</option>}</select></label><div class="form-actions"><button class="primary" [disabled]="saving()||!feedbackApplicationId" (click)="linkFeedback()">Подтвердить связь</button><button class="secondary" (click)="closeActionPanel()">Закрыть</button></div></section>}
+@if(panel==='sheets'&&sheetIntegration){
 <section class="editor" aria-labelledby="sheets-export-title">
 <h2 id="sheets-export-title">Экспорт в Google Sheets</h2>
 <p>{{sheetIntegration['name']}} · {{display('candidateProfileId',sheetIntegration['candidateProfileId'])}}</p>
@@ -570,7 +601,7 @@
   </fieldset>
 </div>
 <p>Используйте пустую или ранее выгруженную в этом формате вкладку. После подтверждения выбранные отклики заменят прежние строки выгрузки в диапазоне A1:H501.</p>
-<div class="form-actions"><button class="primary" [disabled]="saving()||!canPreviewSheet()" (click)="previewSheet()">Предпросмотр</button><button class="secondary" [disabled]="saving()" (click)="sheetIntegration=null;sheetPreview=null">Закрыть</button></div>
+<div class="form-actions"><button class="primary" [disabled]="saving()||!canPreviewSheet()" (click)="previewSheet()">Предпросмотр</button><button class="secondary" [disabled]="saving()" (click)="closeActionPanel()">Закрыть</button></div>
 @if(sheetPreview;as preview){
 <p>Записей на вкладке: {{preview.existing.length ? preview.existing.length-1 : 0}}. Будет записано: {{preview.rows.length-1}}.</p>
 <details><summary>Значения до записи</summary><pre>{{preview.existing | json}}</pre></details>
@@ -579,11 +610,24 @@
 }
 </section>
 }
-@if(dossierVersion&&section()==='resumes'){
+@if(panel==='dossier'&&dossierVersion&&section()==='resumes'){
 <section class="editor"><h2>Извлечь досье из PDF</h2><p>{{dossierVersion['originalName']}}. Агент предложит факты; профиль изменится только после вашего подтверждения.</p>
 <label>CLI-агент извлечения досье<select [(ngModel)]="dossierAgentId"><option value="">Выберите агента</option>@for(agent of dossierAgents();track agent['id']){<option [value]="agent['id']">{{agent['name']}}</option>}</select></label>
-<div class="form-actions"><button class="primary" [disabled]="saving()||!dossierAgentId" (click)="proposeDossier()">Подготовить предложение</button><button class="secondary" (click)="dossierVersion=null">Закрыть</button></div></section>
+<div class="form-actions"><button class="primary" [disabled]="saving()||!dossierAgentId" (click)="proposeDossier()">Подготовить предложение</button><button class="secondary" (click)="closeActionPanel()">Закрыть</button></div></section>
 }
-@if(result()){<section class="result"><h2>Результат действия</h2><pre>{{result()}}</pre></section>}
+    @if(panel==='details'&&actionDetails;as detail){
+      <section class="editor action-details"><h2>{{detail.title}}</h2><pre>{{detail.content}}</pre>
+        <div class="form-actions"><button type="button" class="secondary" (click)="closeActionPanel()">Закрыть</button></div>
+      </section>
+    }
+  </div>
+  <div class="action-dialog-feedback">
+    @if(panel==='browser'&&remoteBusy){<div class="action-feedback" data-state="pending" role="status">Выполняется действие в браузере…</div>}
+    @if(panel==='browser'&&remoteControlError){<div class="action-feedback" data-state="error" role="alert">{{remoteControlError}}</div>}
+    <ng-container [ngTemplateOutlet]="actionStatus" [ngTemplateOutletContext]="{$implicit: 'panel:'+panel}"/>
+  </div>
+}
+</dialog>
+@if(feedback()){<div class="action-fallback"><ng-container [ngTemplateOutlet]="actionStatus" [ngTemplateOutletContext]="{fallback:true}"/></div>}
 <footer>JobFlow · Локальный режим · Внешние подключения включаются пользователем</footer>
 </div></main></div>

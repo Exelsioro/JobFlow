@@ -1,4 +1,4 @@
-import { Component, signal, computed, OnInit, OnDestroy, HostListener, ChangeDetectorRef, Injector, afterNextRender, inject } from '@angular/core';
+import { Component, signal, computed, OnInit, OnDestroy, HostListener, ChangeDetectorRef, Injector, afterNextRender, afterRenderEffect, inject, viewChild, ElementRef } from '@angular/core';
 import { DomSanitizer } from '@angular/platform-browser';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
@@ -12,7 +12,16 @@ import { runStatusLabels, workspaceTime } from './workspace-format';
 import { vacancyBrief } from './vacancy-brief';
 type CliModel = {id:string;displayName:string;isDefault:boolean;defaultReasoningEffort:string;supportedReasoningEfforts:string[]};
 type CliModels = {models:CliModel[];defaultModel:string;fetchedAt:string};
-@Component({selector:'app-root',imports:[CommonModule,FormsModule,WorkspaceDashboard,TaskScheduleEditor,WorkflowProgress,LiveNotifications],templateUrl:'./app.html',styleUrl:'./app.css'})
+type ActionLink = { href: string; label: string };
+type ActionResult = { title: string; content: string };
+type ActionOutcome = { text: string; state?: 'success' | 'queued' | 'error'; link?: ActionLink; result?: ActionResult };
+type ActionFeedback = Omit<ActionOutcome, 'state'> & { scope: string; state: 'pending' | 'success' | 'queued' | 'error' };
+type ActionOptions = { scope?: string; pending?: string; returnToTrigger?: boolean };
+type Panel = 'edit' | 'prepare' | 'login' | 'google' | 'agent' | 'browser' | 'letter' | 'secrets' | 'csv' | 'external' | 'feedback' | 'sheets' | 'dossier' | 'details';
+type RemoteBrowserTarget = {
+  url?: string; title?: string; tab?: number; handoff?: {path: string; token: string}; scope?: string; manualSubmission?: boolean;
+};
+@Component({selector:'app-root',imports:[CommonModule,FormsModule,WorkspaceDashboard,TaskScheduleEditor,WorkflowProgress,LiveNotifications],templateUrl:'./app.html',styleUrls:['./app.css','./action-feedback.css']})
 export class App implements OnInit, OnDestroy {
   readonly scheduleDescription=scheduleDescription;
   readonly taskKinds=taskKinds;
@@ -41,18 +50,155 @@ export class App implements OnInit, OnDestroy {
   reasoningWarning(){if(this.draft['useTaskModelPresets'])return '';const value=this.draft['reasoning'],model=this.selectedModel();return value&&model&&!model.supportedReasoningEfforts.includes(value)?'Сохранённый reasoning '+value+' не поддерживается этой моделью. Выберите доступный уровень.':'';}
   dossierVersion:Row|null=null;dossierAgentId='';
   dossierAgents(){return (this.data()['agents']??[]).filter(x=>x['enabled']&&x['candidateProfileId']===this.dossierVersion?.['candidateProfileId']);}
-  async proposeDossier(){if(!this.dossierVersion||!this.dossierAgentId)return;const row=this.dossierVersion;if(!await this.command('resumes/versions/'+row['versionId']+'/dossier',{candidateProfileId:row['candidateProfileId'],agentId:this.dossierAgentId}))return;this.dossierVersion=null;this.navigate('dossier-proposals');}
+  async proposeDossier() {
+    const row = this.dossierVersion;
+    if (!row || !this.dossierAgentId) return;
+    await this.action(async () => {
+      const proposal = await this.api('resumes/versions/' + row['versionId'] + '/dossier', 'POST',
+        {candidateProfileId: row['candidateProfileId'], agentId: this.dossierAgentId});
+      return {text: 'Предложение готово. Профиль не изменён.',
+        link: {href: this.recordLink('dossier-proposals', proposal.id), label: 'Проверить предложение'}};
+    }, {pending: 'Извлекаем досье…'});
+  }
   async confirmDossier(row:Row){if(confirm('Заменить опыт, навыки, образование, языки и досье профиля этим предложением? Просмотрите его перед подтверждением.'))await this.command('dossier-proposals/'+row['id']+'/confirm');}
   safeLink(value:any){return typeof value==='string'&&/^https?:\/\//i.test(value)?value:null;}
   private readonly changeDetector=inject(ChangeDetectorRef);
   private readonly injector=inject(Injector);
   section=signal('dashboard'); data=signal<Record<string,Row[]>>({});
-  loading=signal(false); saving=signal(false); error=signal(''); message=signal(''); result=signal(''); editing=signal(false); query=signal('');
+  loading=signal(false); saving=signal(false); editing=signal(false); query=signal('');
+  readonly feedback = signal<ActionFeedback | null>(null);
+  actionDetails: ActionResult | null = null;
+  private interaction: {scope: string; label: string} | null = null;
+  private panelOrigin = 'page';
+  private panelTrigger: HTMLElement | null = null;
+  private readonly actionDialog = viewChild<ElementRef<HTMLDialogElement>>('actionDialog');
+  private readonly actionPanel = viewChild<ElementRef<HTMLElement>>('actionPanel');
+
+  constructor() {
+    afterRenderEffect(() => {
+      const dialog = this.actionDialog()?.nativeElement;
+      const panel = this.actionPanel()?.nativeElement;
+      const saving = this.saving();
+      if (!dialog) return;
+      if (!panel) {
+        if (dialog.open) dialog.close();
+        if (!saving && this.panelTrigger) {
+          if (this.panelTrigger.isConnected) this.panelTrigger.focus({preventScroll: true});
+          this.panelTrigger = null;
+        }
+        return;
+      }
+      if (dialog.open) return;
+      const heading = panel.querySelector<HTMLElement>('h2, h3');
+      if (heading) {
+        heading.tabIndex = -1;
+        heading.setAttribute('autofocus', '');
+      }
+      dialog.showModal();
+      panel.scrollTop = 0;
+    });
+  }
+
+  rowScope(row: Row): string {
+    return this.section() + ':' + (row['versionId'] || row['id'] || row['role'] || row['name']);
+  }
+
+  fromAction(event: Event, opensPanel = false) {
+    const target = event.target instanceof Element ? event.target : null;
+    const scope = target?.closest<HTMLElement>('[data-action-scope]')?.dataset['actionScope'] ?? 'page';
+    const button = target?.closest<HTMLElement>('button, a[href]') ?? null;
+    const interaction = {scope, label: button?.innerText.trim() ?? ''};
+    this.interaction = interaction;
+    if (opensPanel) {
+      this.panelOrigin = scope;
+      this.panelTrigger = button;
+      this.feedback.set(null);
+    }
+    queueMicrotask(() => { if (this.interaction === interaction) this.interaction = null; });
+  }
+
+  panelKind(): Panel | null {
+    if (this.remoteBrowserId) return 'browser';
+    if (this.externalReviewApplication) return 'external';
+    if (this.platformLogin && this.platformLoginProfileId === this.profileId) return 'login';
+    if (this.prepareTarget) return 'prepare';
+    if (this.editing()) return 'edit';
+    if (this.googleConnection) return 'google';
+    if (this.activeAgent) return 'agent';
+    if (this.draftApplication) return 'letter';
+    if (this.secretConnection) return 'secrets';
+    if (this.importIntegration) return 'csv';
+    if (this.feedbackEvent) return 'feedback';
+    if (this.sheetIntegration) return 'sheets';
+    if (this.dossierVersion) return 'dossier';
+    return this.actionDetails ? 'details' : null;
+  }
+
+  panelTitle(panel: Panel | null): string {
+    switch (panel) {
+      case 'edit': return (this.draft['id'] ? 'Редактирование: ' : 'Новая запись: ') + this.current().title;
+      case 'prepare': return 'Подготовить отклик';
+      case 'login': return 'Вход на ' + this.platformLogin?.['name'];
+      case 'google': return 'Подключение Google';
+      case 'agent': return 'Запустить: ' + this.activeAgent?.['name'];
+      case 'browser': return this.remotePlatformName || 'Управление браузером';
+      case 'letter': return 'Проверить письмо';
+      case 'secrets': return 'Секреты: ' + this.secretConnection?.['name'];
+      case 'csv': return 'Импорт: ' + this.importIntegration?.['name'];
+      case 'external': return 'Проверка внешнего отклика';
+      case 'feedback': return 'Связать сообщение с откликом';
+      case 'sheets': return 'Экспорт в Google Sheets';
+      case 'dossier': return 'Извлечь досье из PDF';
+      case 'details': return this.actionDetails?.title ?? 'Подробности';
+      default: return '';
+    }
+  }
+
+  closeActionPanel(event?: Event) {
+    event?.preventDefault();
+    if (this.saving()) return;
+    const panel = this.panelKind();
+    if (this.feedback()?.scope === 'panel:' + panel) this.feedback.set(null);
+    this.actionDialog()?.nativeElement.close();
+    switch (panel) {
+      case 'edit': this.editing.set(false); this.modelsRequest?.abort(); break;
+      case 'prepare': this.prepareTarget = null; break;
+      case 'login': this.platformLogin = null; break;
+      case 'google': this.googleConnection = null; break;
+      case 'agent': this.activeAgent = null; this.agentInput = ''; break;
+      case 'browser': this.closeRemoteBrowser(); break;
+      case 'letter': this.draftApplication = null; this.draftLetter = ''; break;
+      case 'secrets': this.secretConnection = null; this.secretJson = '{}'; break;
+      case 'csv': this.importIntegration = null; this.csvText = ''; break;
+      case 'external': this.externalReview = null; this.externalReviewApplication = null; break;
+      case 'feedback': this.feedbackEvent = null; break;
+      case 'sheets': this.sheetIntegration = null; this.sheetPreview = null; break;
+      case 'dossier': this.dossierVersion = null; break;
+      case 'details': this.actionDetails = null; break;
+    }
+  }
+
+  showActionDetails(title: string, value: unknown) {
+    const content = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+    this.actionDetails = { title, content: content || 'Нет данных.' };
+  }
+
+  private actionScope(): string {
+    const panel = this.panelKind();
+    return this.interaction?.scope ?? (panel ? 'panel:' + panel : 'page');
+  }
+
+  private actionError(text: string, scope = this.actionScope()) {
+    if (text === 'Google rejected authorization. Check client settings or reconnect.')
+      text = 'Google отклонил доступ. Переподключите Google для этой интеграции и повторите действие.';
+    this.feedback.set({ scope, state: 'error', text });
+  }
   private selectedProfile = signal('');
   private selectDefaultProfile = true;
   get profileId() { return this.selectedProfile(); }
   set profileId(value: string) {
     if (value === this.profileId) return;
+    if (this.profileId || !this.selectDefaultProfile) this.feedback.set(null);
     this.selectedProfile.set(value);
     this.applicationRequest?.abort();
     this.applicationDetail.set(null);
@@ -65,20 +211,50 @@ export class App implements OnInit, OnDestroy {
     this.importIntegration = null; this.csvText = ''; this.sheetIntegration = null; this.sheetPreview = null;
     this.secretConnection = null; this.secretJson = '{}'; this.platformLogin = null; this.googleConnection = null;
     if (this.remoteBrowserId) this.closeRemoteBrowser();
-    this.result.set(''); this.editing.set(false); this.draft = {};
+    this.actionDetails = null; this.editing.set(false); this.draft = {};
   }
   draft:Row={}; file:File|null=null; resumeId=''; agentInput=''; activeAgent:Row|null=null;
   feedbackEvent:Row|null=null;feedbackApplicationId='';
   feedbackApplications(){return (this.data()['applications']??[]).filter(x=>x['candidateProfileId']===this.feedbackEvent?.['candidateProfileId']&&['Submitted','EmployerResponded'].includes(x['state']));}
-  async linkFeedback(){if(!this.feedbackEvent)return;await this.command('feedback/'+this.feedbackEvent['id']+'/link',{applicationId:this.feedbackApplicationId});if(!this.error())this.feedbackEvent=null;}
+  async linkFeedback() {
+    if (!this.feedbackEvent) return;
+    await this.action(async () => {
+      const id = this.feedbackEvent!['id'];
+      await this.api('feedback/' + id + '/link', 'POST', {applicationId: this.feedbackApplicationId});
+      this.feedbackEvent = null;
+      return {text: 'Сообщение связано с откликом.'};
+    }, {pending: 'Связываем сообщение…', returnToTrigger: true});
+  }
   importIntegration:Row|null=null; csvText='';
-  async selectCsv(event:Event){const file=(event.target as HTMLInputElement).files?.[0];if(file){if(file.size>5242880){this.error.set('Максимум 5 МБ.');return;}this.csvText=await file.text();}}
-  async previewImport(){if(this.importIntegration)await this.command('integrations/'+this.importIntegration['id']+'/preview',{csv:this.csvText});}
+  async selectCsv(event: Event) {
+    const input = event.target as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file) return;
+    if (file.size > 5242880) {
+      input.value = '';
+      this.actionError('Выберите CSV-файл не больше 5 МБ.');
+      return;
+    }
+    try {
+      const text = await file.text();
+      if (input.isConnected && input.files?.[0] === file) this.csvText = text;
+    } catch {
+      if (input.isConnected) this.actionError('Не удалось прочитать файл. Выберите его ещё раз.', 'panel:csv');
+    }
+  }
+  async previewImport() {
+    if (!this.importIntegration) return;
+    await this.action(async () => {
+      const preview = await this.api('integrations/' + this.importIntegration!['id'] + '/preview', 'POST', {csv: this.csvText});
+      return {text: 'Строк в предпросмотре: ' + preview.rowCount + '. Пока ничего не импортировано.',
+        link: {href: this.recordLink('imports', preview.id), label: 'Проверить строки импорта'}};
+    }, {pending: 'Готовим предпросмотр…'});
+  }
   async declareNoPriorJournal(row:Row){
     if(!confirm('У этой интеграции нет старого журнала откликов? Это разрешит ручное одобрение, но не отправит отклики.'))return;
     await this.action(async()=>{
       await this.api('integrations/'+row['id']+'/no-prior-journal','POST',{});
-      this.message.set('Отмечено: старого журнала нет. Отклики не отправлены.');
+      return {text: 'Отмечено: старого журнала нет. Отклики не отправлены.'};
     });
   }
   sheetIntegration:Row|null=null;
@@ -118,26 +294,60 @@ export class App implements OnInit, OnDestroy {
     await this.action(async()=>{
       const preview=await this.api('integrations/'+integration['id']+'/sheets/preview','POST',target);
       if(this.sheetIntegration===integration)this.sheetPreview=preview;
-    });
+      return {text: 'Предпросмотр готов. В Google Sheets ничего не записано.'};
+    }, {pending: 'Читаем вкладку Sheets…'});
   }
   async confirmSheet(){
     if(!this.sheetIntegration||!this.sheetPreview||this.sheetPreview.tab!==this.sheetTab.trim())return;
     const {digest}=this.sheetPreview;
     const integration=this.sheetIntegration;
     this.sheetPreview=null;
-    await this.command('integrations/'+integration['id']+'/sheets/confirm',{...this.sheetTarget(),digest});
+    await this.action(async () => {
+      const result = await this.api('integrations/' + integration['id'] + '/sheets/confirm', 'POST', {...this.sheetTarget(), digest});
+      return {text: 'Записано строк: ' + result.exported + '. Вкладка: ' + result.tab + '.'};
+    }, {pending: 'Записываем строки в Sheets…'});
   }
   googleConnection:Row|null=null;
   async connectGoogle(row:Row){
     const remote=!['127.0.0.1','localhost','[::1]','::1'].includes(location.hostname);
-    if(remote){this.closeRemoteBrowser();this.googleConnection=row;this.error.set('');return;}
+    if(remote){this.closeRemoteBrowser();this.googleConnection=row;return;}
     await this.action(async()=>{
       const result=await this.api('integrations/'+row['id']+'/google/connect','POST',{});
       location.assign(result.authorizationUrl);
-    });
+    }, {pending: 'Открываем вход в Google…'});
+  }
+  async checkGoogleConnection() {
+    const source = this.googleConnection;
+    if (!source) return;
+    await this.refresh();
+    if (this.googleConnection !== source) return;
+    const current = this.data()['integrations']?.find(row => row['id'] === source['id']);
+    if (this.unavailable().includes('integrations') || !current) {
+      this.actionError('Не удалось обновить эту интеграцию. Повторите попытку.', 'panel:google');
+      return;
+    }
+    this.feedback.set({scope: 'panel:google', state: current['hasSecrets'] ? 'success' : 'error', text: current['hasSecrets']
+      ? 'Данные для входа сохранены. Для проверки доступа прочитайте источник.'
+      : 'Данные для входа не найдены. Завершите подключение в браузере на компьютере с JobFlow.'});
   }
   secretConnection:Row|null=null; secretJson='{}';
-  async saveSecrets(){if(!this.secretConnection)return;await this.action(async()=>{await this.api((this.secretConnection!['kind']?'integrations/':'mcp/')+this.secretConnection!['id']+'/secrets','POST',JSON.parse(this.secretJson));this.secretJson='{}';this.secretConnection=null;this.message.set('Секреты сохранены отдельно от конфигурации.');});}
+  async saveSecrets() {
+    const row = this.secretConnection;
+    if (!row) return;
+    let values: unknown;
+    try { values = JSON.parse(this.secretJson); }
+    catch { this.actionError('Введите корректный JSON-объект.'); return; }
+    if (!values || typeof values !== 'object' || Array.isArray(values) || Object.values(values).some(value => typeof value !== 'string')) {
+      this.actionError('Укажите JSON-объект со строковыми значениями.');
+      return;
+    }
+    await this.action(async () => {
+      await this.api((row['kind'] ? 'integrations/' : 'mcp/') + row['id'] + '/secrets', 'POST', values);
+      this.secretJson = '{}';
+      this.secretConnection = null;
+      return {text: 'Секреты сохранены.'};
+    }, {pending: 'Сохраняем секреты…', returnToTrigger: true});
+  }
   draftApplication:Row|null=null; draftLetter='';
   applicationDetail=signal<Row|null>(null);applicationDetailLoading=signal(false);applicationDetailError=signal('');
   readonly applicationVacancyBrief = computed(() => {
@@ -156,11 +366,12 @@ export class App implements OnInit, OnDestroy {
     const detail=this.applicationDetail(),text=this.applicationClarificationText.trim();if(!detail||!text||this.saving())return;
     const id=detail['application'].id,revision=this.clarificationDraftRevision??detail['application'].revision;
     await this.action(async()=>{
-      try{await this.api('applications/'+id+'/clarifications','POST',{text,revision,outsideAgeLimit:this.clarificationOutsideAgeLimit});}
+      let queued: Row;
+      try{queued=await this.api('applications/'+id+'/clarifications','POST',{text,revision,outsideAgeLimit:this.clarificationOutsideAgeLimit});}
       catch(e){await this.loadApplication(id);this.clarificationDraftRevision=this.applicationDetail()?.['application'].revision??null;throw e;}
       this.applicationClarificationText='';this.clarificationOutsideAgeLimit=false;this.clarificationDraftRevision=null;
-      this.message.set('Уточнение передано. Этот отклик поставлен на доработку и перепроверку; автоотправка выключена.');
-    });
+      return this.queuedAction('Уточнение передано. Доработка в очереди; автоотправка выключена.', queued['taskId']);
+    }, {scope: 'application-clarification', pending: 'Передаём уточнение…'});
   }
   private applicationRequest:AbortController|null=null;
   private readonly sanitizer=inject(DomSanitizer);
@@ -190,7 +401,7 @@ export class App implements OnInit, OnDestroy {
       const previous=this.applicationDetail()?.['application'];
       if(previous&&previous.revision!==detail.application.revision){
         this.applicationNextState='';
-        if(this.applicationStatusEditing)this.message.set('Отклик обновился. Проверьте текущее состояние и выберите новый статус заново.');
+        if(this.applicationStatusEditing&&!this.saving())this.actionError('Отклик обновился. Выберите новый статус заново.', 'application-controls');
       }
       this.applicationDetail.set(detail);this.applicationStatusRevision=detail.application.revision;
       if(opening)afterNextRender(()=>{
@@ -212,7 +423,18 @@ export class App implements OnInit, OnDestroy {
     }
     finally{clearTimeout(timeout);if(this.applicationRequest===request){this.applicationDetailLoading.set(false);this.changeDetector.markForCheck();}}
   }
-  beginApplicationStatusChange(){this.applicationStatusEditing=true;this.applicationNextState='';this.applicationStatusRevision=this.applicationDetail()!['application'].revision;}
+  beginApplicationStatusChange() {
+    this.applicationStatusEditing = true;
+    this.applicationNextState = '';
+    this.applicationStatusRevision = this.applicationDetail()!['application'].revision;
+    if (this.feedback()?.scope === 'application-controls') this.feedback.set(null);
+    afterNextRender(() => document.getElementById('application-next-state')?.focus(), {injector: this.injector});
+  }
+  endApplicationStatusChange() {
+    this.applicationStatusEditing = false;
+    this.applicationNextState = '';
+    afterNextRender(() => document.getElementById('application-change-status')?.focus({preventScroll: true}), {injector: this.injector});
+  }
   selectWorkspaceProfile(value: string) {
     this.selectDefaultProfile = !!value;
     if (value !== this.profileId && this.recordId()) this.clearRecord();
@@ -224,8 +446,9 @@ export class App implements OnInit, OnDestroy {
     await this.action(async()=>{
       try{await this.api('applications/'+id+'/transition','POST',{state,revision});}
       catch(e){await this.loadApplication(id);if((e as Error).message==='Application changed; refresh first.')throw new Error('Отклик изменился. Проверьте текущее состояние и выберите статус заново.');throw e;}
-      this.applicationStatusEditing=false;this.applicationNextState='';this.message.set('Статус отклика изменён.');
-    });
+      this.endApplicationStatusChange();
+      return {text: 'Статус отклика изменён.'};
+    }, {scope: 'application-controls', pending: 'Сохраняем статус…'});
   }
   applicationStateHint(state:string){return ({AwaitingHumanAction:'Форма ждёт вашего действия в сохранённой вкладке.',Discovered:'Обработка ещё не началась.',Evaluating:'Workflow оценивает соответствие вакансии.',Drafting:'Готовятся письмо и резюме.',ReadyForReview:'Проверьте письмо, PDF и уточнения перед одобрением.',ReadyToSubmit:'Отклик одобрен. Отправка ещё не подтверждена.',Blocked:'Подготовка остановлена. Ниже указана причина.',Rejected:'Отклик отклонён.',Submitting:'Отправка выполняется. Не повторяйте её.',SubmissionUnknown:'Отправка была начата, но подтверждения нет. Сначала проверьте площадку.',Submitted:'Отправка подтверждена.',EmployerResponded:'Получен ответ работодателя.',Closed:'Работа с откликом завершена.',Skipped:'Вакансия пропущена при обработке.'} as Record<string,string>)[state]??'';}
   applicationHistoryText(event:Row){
@@ -235,7 +458,7 @@ export class App implements OnInit, OnDestroy {
     }
     return event['action']==='BrowserApplicationBlocked'?'Подготовка остановлена: '+event['details']:event['details'];
   }
-  async editLetter(row:Row){this.draftApplication={...row};this.draftLetter=row['coverLetter'];setTimeout(()=>{const editor=document.getElementById('application-letter-editor');editor?.scrollIntoView({block:'start'});editor?.querySelector('textarea')?.focus();});}
+  editLetter(row:Row){this.draftApplication={...row};this.draftLetter=row['coverLetter'];}
   readonly letterCopyStatus = signal<{ id: string; text: string } | null>(null);
 
   async copyLetter(id: string, letter: string) {
@@ -267,19 +490,29 @@ export class App implements OnInit, OnDestroy {
     }
     this.letterCopyStatus.set({ id, text: copied ? 'Письмо скопировано' : 'Не удалось скопировать. Выделите текст и скопируйте вручную.' });
   }
-  async saveLetter(){if(!this.draftApplication)return;await this.action(async()=>{await this.api('applications/'+this.draftApplication!['id']+'/draft','PUT',{letter:this.draftLetter,revision:this.draftApplication!['revision']});this.draftApplication=null;this.message.set('Черновик сохранён.');});}
+  async saveLetter() {
+    const row = this.draftApplication;
+    if (!row) return;
+    await this.action(async () => {
+      await this.api('applications/' + row['id'] + '/draft', 'PUT', {letter: this.draftLetter, revision: row['revision']});
+      this.draftApplication = null;
+      this.draftLetter = '';
+      return {text: 'Черновик письма сохранён.'};
+    }, {pending: 'Сохраняем письмо…', returnToTrigger: true});
+  }
   browserDraft:Row|null=null;
   async openHumanAction(id:string,token:string,browserId:string){
     const path='applications/'+id+'/browser-draft/';
-    const opened=await this.action(async()=>{await this.api(path+'show','POST',{token});});
-    if(opened)await this.showRemoteBrowser(browserId,'','Сохранённая форма отклика',0,{path,token});
+    const scope = this.actionScope();
+    const opened=await this.action(async()=>{await this.api(path+'show','POST',{token});}, {scope, pending: 'Открываем вкладку…'});
+    if(opened)await this.showRemoteBrowser(browserId, {title: 'Сохранённая форма отклика', handoff: {path, token}, scope});
   }
   async continueHumanAction(id:string,token:string){
     this.closeRemoteBrowser();
     await this.action(async()=>{
       const result=await this.api('applications/'+id+'/browser-draft/continue','POST',{token});
-      this.message.set(result.message);
-    });
+      return {text: result.message};
+    }, {scope: 'application-handoff', pending: 'Проверяем состояние отклика…'});
     await this.loadApplication(id);
   }
   externalReview:Row|null=null;
@@ -289,18 +522,21 @@ export class App implements OnInit, OnDestroy {
     await this.action(async()=>{
       const review=await this.api('applications/'+row['id']+'/browser-draft/review');
       if(this.externalReviewApplication===row)this.externalReview=review;
-    });
+    }, {scope: 'panel:external', pending: 'Загружаем сохранённую форму…'});
   }
   async takeOverExternalDraft(){
     const row=this.externalReviewApplication,review=this.externalReview;if(!row||!review)return;
     let browser:Row|null=null;
+    const scope = this.panelOrigin;
     await this.action(async()=>{
       browser=await this.api('applications/'+row['id']+'/browser-draft/release','POST',{
         revision:row['revision'],fingerprint:review['report'].fingerprint});
       this.externalReview=null;this.externalReviewApplication=null;
-      this.message.set('Форма передана вам. Проверьте её и отправьте вручную, затем отметьте отклик отправленным.');
-    });
-    if(browser){const value=browser as Row;await this.showRemoteBrowser(value['browserId'],'','Внешняя форма отклика',value['tab']);}
+    }, {pending: 'Передаём управление формой…'});
+    if (browser) {
+      const value = browser as Row;
+      await this.showRemoteBrowser(value['browserId'], {title: 'Внешняя форма отклика', tab: value['tab'], scope, manualSubmission: true});
+    }
   }
   browserPreview:Row|null=null;
   browserContactName='';
@@ -357,43 +593,45 @@ export class App implements OnInit, OnDestroy {
   }
   async authorizePlatform(row:Row){
     if(this.saving()||this.loading())return;
-    this.error.set('');this.message.set('');this.platformLogin=row;this.platformLoginProfileId=this.profileId;
+    this.platformLogin=row;this.platformLoginProfileId=this.profileId;
     const profiles=this.data()['browser-profiles']??[],candidates=this.platformLoginCandidates(row);
     this.platformLoginBrowserId=candidates.length===1?candidates[0]['id']:candidates.length===0&&profiles.length===1?profiles[0]['id']:'';
     if(this.platformLoginBrowserId)await this.openPlatformLogin();
-    else setTimeout(()=>document.getElementById('platform-login-heading')?.focus());
   }
   async openPlatformLogin(){
     const platform=this.platformLogin,id=this.platformLoginBrowserId;
     if(!platform||!id||this.saving())return;
     if(this.platformLoginProfileId!==this.profileId){this.platformLogin=null;return;}
-    if(!(this.data()['browser-profiles']??[]).some(x=>x['id']===id)){this.error.set('Браузерный профиль больше недоступен. Обновите список и выберите другой.');return;}
+    if(!(this.data()['browser-profiles']??[]).some(x=>x['id']===id)){this.actionError('Браузерный профиль больше недоступен. Обновите список и выберите другой.', 'panel:login');return;}
     this.platformLoginOpeningId=platform['id'];
     try{
-      await this.showRemoteBrowser(id,platform['url'],platform['name']);
-      if(this.remoteBrowserId===id){this.platformLogin=null;if(!this.error())this.message.set('Браузер открыт для входа на '+platform['name']+'.');}
+      await this.showRemoteBrowser(id, {url: platform['url'], title: platform['name'], scope: 'panel:login'});
+      if(this.remoteBrowserId===id)this.platformLogin=null;
     }finally{this.platformLoginOpeningId='';this.changeDetector.markForCheck();}
   }
   remotePlatformName='';
   remoteBrowserId='';remoteTabs:Row[]=[];remoteTab=0;remoteUrl='';remoteText='';remoteScreen='';remoteBusy=false;remoteHidden=true;remoteImageLoading=false;remoteUpdating=false;remoteError='';
+  remoteControlError = '';
+  remoteManualSubmission = false;
   private remoteGeneration=0;
   private remoteTimer:ReturnType<typeof setInterval>|null=null;
   pinnedHandoff:{path:string,token:string}|null=null;
-  async showRemoteBrowser(id:string,url='',platformName='',tab=0,handoff:{path:string,token:string}|null=null){
+  async showRemoteBrowser(id: string, target: RemoteBrowserTarget = {}) {
+    const {url = '', title = '', tab = 0, handoff = null, scope = this.actionScope(), manualSubmission = false} = target;
     this.closeRemoteBrowser();
     await this.action(async()=>{
       this.pinnedHandoff=handoff;
       if(!handoff)await this.api('browser-profiles/'+id+'/open','POST',{});
       this.remoteBrowserId=id;this.remoteTab=tab;
-      this.remotePlatformName=platformName;this.remoteUrl=url;
+      this.remotePlatformName=title;this.remoteUrl=url;this.remoteManualSubmission=manualSubmission;
       this.changeDetector.markForCheck();
-      if(platformName)setTimeout(()=>document.getElementById('remote-browser-heading')?.focus());
+      afterNextRender(() => document.getElementById('remote-browser-heading')?.focus(), {injector: this.injector});
       this.remoteTimer=setInterval(()=>{if(!document.hidden&&!this.remoteUpdating)void this.updateRemoteBrowser();},2000);
       if(url)await this.remoteControl('navigate',url);
       else await this.updateRemoteBrowser();
-    });
+    }, {scope, pending: 'Открываем браузер…'});
   }
-  closeRemoteBrowser(){this.remoteGeneration++;if(this.remoteTimer)clearInterval(this.remoteTimer);this.remoteTimer=null;this.remoteBrowserId='';this.remoteTab=0;this.remoteTabs=[];this.remoteUrl='';this.remoteText='';if(this.remoteScreen)URL.revokeObjectURL(this.remoteScreen);this.remoteScreen='';this.remoteImageLoading=false;this.remoteUpdating=false;this.remoteBusy=false;this.remoteError='';this.remoteQueue=Promise.resolve();this.changeDetector.markForCheck();}
+  closeRemoteBrowser(){this.remoteGeneration++;if(this.remoteTimer)clearInterval(this.remoteTimer);this.remoteTimer=null;this.remoteBrowserId='';this.remoteTab=0;this.remoteTabs=[];this.remoteUrl='';this.remoteText='';if(this.remoteScreen)URL.revokeObjectURL(this.remoteScreen);this.remoteScreen='';this.remoteImageLoading=false;this.remoteUpdating=false;this.remoteBusy=false;this.remoteError='';this.remoteControlError='';this.remoteManualSubmission=false;this.remoteQueue=Promise.resolve();this.changeDetector.markForCheck();}
   async updateRemoteBrowser(){
     const id=this.remoteBrowserId,generation=this.remoteGeneration,tab=this.remoteTab;if(!id||this.remoteUpdating)return;
     this.remoteUpdating=true;this.remoteImageLoading=true;this.changeDetector.markForCheck();
@@ -416,7 +654,11 @@ export class App implements OnInit, OnDestroy {
           const result=await this.api('browser-profiles/'+id+'/tabs','GET',undefined,AbortSignal.timeout(12000));
           if(!current())return;
           this.remoteTabs=result.tabs;
-          if(result.automating){this.closeRemoteBrowser();this.message.set('Управление браузером передано workflow.');return;}
+          if(result.automating){
+            this.closeRemoteBrowser();
+            this.feedback.set({scope: this.panelOrigin, state: 'success', text: 'Управление браузером передано workflow.'});
+            return;
+          }
           if(!this.remoteTabs.some(x=>x['index']===tab))this.remoteTab=this.remoteTabs[0]?.['index']??0;
           const active=this.remoteTabs.find(x=>x['index']===this.remoteTab);
           if(!this.remoteBusy&&document.activeElement?.id!=='remote-browser-address')this.remoteUrl=active?.['url']==='about:blank'?'':active?.['url']??'';
@@ -435,16 +677,16 @@ export class App implements OnInit, OnDestroy {
     if(!id)return;
     const work=this.remoteQueue.then(async()=>{
       if(this.remoteBrowserId!==id||this.remoteGeneration!==generation)return;
-      this.remoteBusy=true;this.error.set('');this.changeDetector.markForCheck();
+      this.remoteBusy=true;this.remoteControlError='';this.changeDetector.markForCheck();
       const pinned=this.pinnedHandoff;
       const path=pinned?pinned.path+'handoff-control?token='+pinned.token:'browser-profiles/'+id+'/control';
       try{await this.api(path,'POST',{action,value,tab,x,y},AbortSignal.timeout(35000));}
-      catch(e){if(this.remoteGeneration===generation)this.error.set((e as Error).name==='TimeoutError'?'Браузер не ответил за 35 секунд. Проверьте экран и повторите действие.':(e as Error).message);}
+      catch(e){if(this.remoteGeneration===generation)this.remoteControlError=(e as Error).name==='TimeoutError'?'Браузер не ответил за 35 секунд. Проверьте экран и повторите действие.':(e as Error).message;}
       finally{if(this.remoteGeneration===generation){this.remoteBusy=false;this.changeDetector.markForCheck();void this.updateRemoteBrowser();}}
     });
     this.remoteQueue=work.catch(()=>{});await work;
   }
-  async showWorkflowBrowser(row:Row){const first=this.selectedPlatforms(row)[0];const url=(this.data()['platforms']??[]).find(x=>x['id']===first)?.['url']??'';await this.showRemoteBrowser(row['browserProfileId'],url);}
+  async showWorkflowBrowser(row:Row){const first=this.selectedPlatforms(row)[0];const url=(this.data()['platforms']??[]).find(x=>x['id']===first)?.['url']??'';await this.showRemoteBrowser(row['browserProfileId'],{url});}
   async sendRemoteText(){const text=this.remoteText;this.remoteText='';if(text)await this.remoteControl('text',text);}
   async remoteClick(event:MouseEvent){const img=event.currentTarget as HTMLImageElement;img.parentElement?.focus();const rect=img.getBoundingClientRect();await this.remoteControl('click','',(event.clientX-rect.left)*img.naturalWidth/rect.width,(event.clientY-rect.top)*img.naturalHeight/rect.height);}
   async remoteKey(event:KeyboardEvent){
@@ -474,6 +716,8 @@ export class App implements OnInit, OnDestroy {
   recordId=signal('');
   prepareTarget:Row|null=null;preparationWorkflowId='';preparationProfileId='';preparationOutsideAgeLimit=false;
   recordLink(section:string,id:string){return '#'+section+'?record='+encodeURIComponent(id);}
+  readonly taskRunFilter = signal('');
+  private focusRelatedRecord = false;
   readonly routeAction=signal('');
   readonly notificationActions=computed(()=>{
     const data=this.data();
@@ -534,15 +778,18 @@ export class App implements OnInit, OnDestroy {
     const app=(this.data()['applications']??[]).find(x=>x['candidateProfileId']===this.preparationProfileId&&x['vacancyId']===this.prepareTarget?.['id']);
     const workflows=this.preparationWorkflows();
     this.preparationWorkflowId=(workflows.find(x=>x['id']===app?.['workflowDefinitionId'])??workflows[0])?.['id']??'';
-    this.error.set('');
-    setTimeout(()=>document.getElementById('preparation-heading')?.scrollIntoView({block:'start',behavior:'smooth'}));
   }
   async prepareApplication(){
     if(!this.prepareTarget||!this.preparationWorkflowId||this.saving()||(!this.preparationOutsideAgeLimit&&!!this.preparationFreshnessWarning()))return;
     const target=this.prepareTarget;
-    await this.action(async()=>{await this.api('vacancies/'+target['id']+'/prepare','POST',{workflowDefinitionId:this.preparationWorkflowId,outsideAgeLimit:this.preparationOutsideAgeLimit});this.prepareTarget=null;this.message.set('Подготовка поставлена в очередь службы поиска. Новый поиск и отправка отклика не выполняются. Результат появится в уведомлениях и откликах.');});
+    await this.action(async () => {
+      const request = await this.api('vacancies/' + target['id'] + '/prepare', 'POST',
+        {workflowDefinitionId: this.preparationWorkflowId, outsideAgeLimit: this.preparationOutsideAgeLimit});
+      this.prepareTarget = null;
+      return this.queuedAction('Подготовка в очереди. Отклик не отправлен.', request.taskId);
+    }, {pending: 'Ставим подготовку в очередь…', returnToTrigger: true});
   }
-  clearRecord(){this.recordId.set('');location.hash=this.section();}
+  clearRecord(){this.recordId.set('');this.taskRunFilter.set('');location.hash=this.section();}
   readonly runSummaryColumns = ['workflowDefinitionId', 'status', 'checked', 'prepared', 'submitted', 'createdAt'];
   readonly listColumns = computed(() => this.section() === 'workflow-runs' ? this.runSummaryColumns : this.current().columns ?? []);
   readonly runDetailColumns = computed(() => (this.current().columns ?? []).filter(key => !this.runSummaryColumns.includes(key)));
@@ -613,7 +860,7 @@ export class App implements OnInit, OnDestroy {
       await this.api('tasks/remove','POST',rows.map(row=>row['id']));
       this.selectedTasks.set(new Set());
       if(rows.some(row=>row['id']===this.draft['id']))this.editing.set(false);
-      this.message.set('Удалено из планировщика: '+rows.length+'.');
+      return {text: 'Удалено из планировщика: '+rows.length+'.'};
     });
   }
   vacancyStatusFilter=signal('all');
@@ -632,8 +879,10 @@ export class App implements OnInit, OnDestroy {
     const section=this.section();
     const record=this.recordId();
     const query=this.query().trim().toLowerCase();
+    const taskId = this.taskRunFilter();
     const rows=(this.data()[section]??[]).filter(row=>{
       if (section==='tasks' && row['removedAt']) return false;
+      if (section === 'runs' && taskId && row['scheduledTaskId'] !== taskId) return false;
       if (record && ![row['id'],row['versionId']].includes(record)) return false;
       if (section==='resumes' && row['origin']==='AgentGenerated') return false;
       if (section==='vacancies' && !record && !!row['isArchived']!==this.vacancyArchive()) return false;
@@ -875,8 +1124,74 @@ export class App implements OnInit, OnDestroy {
     this.navigate('applications');
   }
   @HostListener('window:hashchange') onHashChange(){this.applyHashRoute();if(this.recordId()||this.journals.has(this.section())||this.section()==='notifications')void this.refresh();if(!this.recordId()){this.applicationRequest?.abort();this.applicationDetail.set(null);this.applicationStatusEditing=false;this.applicationNextState='';}}
-  private applyHashRoute(){const [key,params='']=location.hash.slice(1).split('?');if(!this.sections.some(x=>x.key===key)){this.navigate('dashboard',false);return;}const route=new URLSearchParams(params);const id=route.get('record')??'';this.routeAction.set(id?(route.get('action')??''):'');if(key!==this.section())this.navigate(key,false);this.recordId.set(id);this.revealNavigation(key);if(id){this.query.set('');this.vacancyStatusFilter.set('all');this.vacancyEvaluationFilter.set([]);}}
-  navigate(key:string,updateHash=true){this.selectedTasks.set(new Set());this.applicationRequest?.abort();this.applicationDetail.set(null);this.applicationStatusEditing=false;this.applicationNextState='';this.recordId.set('');this.prepareTarget=null;this.googleConnection=null;this.revealNavigation(key);this.mobileNavigationOpen=false;this.addingPlatform=false;this.section.set(key);if(updateHash)location.hash=key;this.query.set('');this.editing.set(false);this.result.set('');this.activeAgent=null;this.draftApplication=null;this.browserDraft=null;this.browserPreview=null;this.externalReview=null;this.externalReviewApplication=null;this.feedbackEvent=null;this.importIntegration=null;this.sheetIntegration=null;this.sheetPreview=null;this.secretConnection=null;this.secretJson='{}';this.error.set('');this.message.set('');}
+  private applyHashRoute() {
+    const [key, params = ''] = location.hash.slice(1).split('?');
+    if (!this.sections.some(section => section.key === key)) { this.navigate('dashboard', false); return; }
+    const route = new URLSearchParams(params);
+    const id = route.get('record') ?? '';
+    const taskId = key === 'runs' ? route.get('task') ?? '' : '';
+    if (key !== this.section()) this.navigate(key, false);
+    this.routeAction.set(id ? route.get('action') ?? '' : '');
+    this.focusRelatedRecord = key !== 'applications' && (!!id || !!taskId);
+    this.recordId.set(id);
+    this.taskRunFilter.set(taskId);
+    this.revealNavigation(key);
+    if (id || taskId) {
+      this.query.set('');
+      this.vacancyStatusFilter.set('all');
+      this.vacancyEvaluationFilter.set([]);
+    }
+    if (key === 'integrations' && route.has('google')) {
+      const source = route.get('source');
+      const scope = source ? 'integrations:' + source : 'page';
+      if (route.get('google') === 'connected') {
+        this.feedback.set({scope, state: 'success', text: 'Доступ Google сохранён. Проверьте его кнопкой «Прочитать источник».'});
+      } else {
+        this.actionError('Не удалось подключить Google. Запустите подключение заново.', scope);
+      }
+      history.replaceState(history.state, '', '#integrations');
+    }
+  }
+  navigate(key: string, updateHash = true) {
+    this.selectedTasks.set(new Set());
+    this.applicationRequest?.abort();
+    this.applicationDetail.set(null);
+    this.applicationStatusEditing = false;
+    this.applicationNextState = '';
+    this.recordId.set('');
+    this.taskRunFilter.set('');
+    this.prepareTarget = null;
+    this.googleConnection = null;
+    this.platformLogin = null;
+    if (this.remoteBrowserId) this.closeRemoteBrowser();
+    this.revealNavigation(key);
+    this.mobileNavigationOpen = false;
+    this.addingPlatform = false;
+    this.section.set(key);
+    if (updateHash) location.hash = key;
+    this.query.set('');
+    this.editing.set(false);
+    this.feedback.set(null);
+    this.actionDetails = null;
+    this.panelTrigger = null;
+    this.panelOrigin = 'page';
+    this.activeAgent = null;
+    this.agentInput = '';
+    this.draftApplication = null;
+    this.draftLetter = '';
+    this.browserDraft = null;
+    this.browserPreview = null;
+    this.externalReview = null;
+    this.externalReviewApplication = null;
+    this.feedbackEvent = null;
+    this.importIntegration = null;
+    this.csvText = '';
+    this.sheetIntegration = null;
+    this.sheetPreview = null;
+    this.secretConnection = null;
+    this.secretJson = '{}';
+    this.dossierVersion = null;
+  }
   readonly api = requestApi;
 
   async refresh() {
@@ -900,6 +1215,10 @@ export class App implements OnInit, OnDestroy {
       const owner = focused ? this.ownerProfile(focused) : null;
       if (owner && owner !== 'unknown-owner' && owner !== this.profileId) this.profileId = owner;
       if (this.section() === 'applications' && this.recordId()) await this.loadApplication(this.recordId());
+      if (this.focusRelatedRecord) {
+        this.focusRelatedRecord = false;
+        afterNextRender(() => document.getElementById('related-record-heading')?.focus(), {injector: this.injector});
+      }
     } finally {
       if (this.refreshRequest === request) this.loading.set(false);
     }
@@ -908,7 +1227,7 @@ export class App implements OnInit, OnDestroy {
     executionMode:'browser',vacancySource:'search',applicationStatusFilter:'pending',evaluationResultFilter:'all',autoSubmit:false,checkMail:false,maxApplicationsPerRun:10,maxVacancyChecksPerRun:30,maxVacanciesPerPlatform:100,maxBrowserSteps:80,resumeMode:'tailor',freshnessDays:7,instructions:'Используй только предоставленное досье. Не добавляй отсутствующий опыт. Работай только с актуальными открытыми вакансиями.',
     intervalMinutes:60,scheduleKind:'interval',localTime:'09:00',daysOfWeek:'1,2,3,4,5',maxRetries:2,timeZone:Intl.DateTimeFormat().resolvedOptions().timeZone,enabled:false,taskType:'Evaluation',userPromptTemplate:'{{input}}',
     systemPrompt:'Use only verified candidate facts. Clearly identify uncertainty.',model:'',reasoning:'',responseLanguage:'ru',useTaskModelPresets:true,
-    outputSchema:'{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"],"additionalProperties":false}'};this.editing.set(true);this.error.set('');void this.loadModels();}
+    outputSchema:'{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"],"additionalProperties":false}'};this.editing.set(true);void this.loadModels();}
   edit(row:Row){this.addingPlatform=false;this.draft={...row};this.editing.set(true);void this.loadModels();}
   copy(row:Row){this.addingPlatform=false;this.draft={...row,name:row['name']+' — копия',enabled:false};delete this.draft['id'];this.editing.set(true);void this.loadModels();}
   options(field:Field){if(field.source==='browser-agents')return (this.data()['agents']??[]).filter(x=>x['taskType']==='BrowserAutomation'&&x['candidateProfileId']===this.draft['candidateProfileId']);if(field.source==='mail-agents')return (this.data()['agents']??[]).filter(x=>x['taskType']==='MailAnalysis'&&x['candidateProfileId']===this.draft['candidateProfileId']);let list=field.source?this.data()[field.source]??[]:[];if(field.source==='resumes')list=list.filter(x=>x['candidateProfileId']===this.draft['candidateProfileId']&&x['origin']!=='AgentGenerated');if(field.source==='vacancies')list=list.filter(x=>!x['isArchived']);return list;}
@@ -918,14 +1237,14 @@ export class App implements OnInit, OnDestroy {
   async saveInlinePlatform(){
     if(this.saving())return;
     const name=this.platformNameInput.trim(),url=this.platformUrlInput.trim();
-    if(!name){this.error.set('Укажите название площадки.');return;}
+    if(!name){this.actionError('Укажите название площадки.');return;}
     try{if(!['http:','https:'].includes(new URL(url).protocol))throw new Error();}
-    catch{this.error.set('Укажите полный адрес площадки, например https://hh.ru.');return;}
+    catch{this.actionError('Укажите полный адрес площадки, например https://hh.ru.');return;}
     await this.action(async()=>{
       const platform=await this.api('platforms','POST',{name,url,adapter:'browser'});
       this.data.update(data=>({...data,platforms:[...(data['platforms']??[]),platform]}));
       this.draft['jobPlatformId']=platform.id;this.addingPlatform=false;
-      this.message.set('Площадка добавлена и выбрана. Сохраните аккаунт.');
+      return {text: 'Площадка добавлена и выбрана. Сохраните аккаунт.'};
     });
   }
   optionName(row:Row){return(row['name']??row['title']??row['id'])+(row['version']?' · v'+row['version']:'');}
@@ -951,46 +1270,145 @@ export class App implements OnInit, OnDestroy {
       default: return true;
     }
   }
-  async save(){if(this.saving())return;if(this.section()==='accounts'&&this.addingPlatform){await this.saveInlinePlatform();return;}await this.action(async()=>{if(this.section()==='integrations'&&this.draft['kind']==='gmail'&&!this.draft['endpoint'])this.draft['endpoint']=this.gmailEndpoint;if(this.section()==='workflows'&&this.draft['executionMode']!=='browser'){this.draft['autoSubmit']=false;this.draft['browserProfileId']=null;this.draft['browserAgentId']=null;this.draft['resumeMode']='fixed';this.draft['resumeAgentId']=null;}if(this.section()==='integrations'&&!['gmail','hh-chats','feedback-json'].includes(this.draft['kind']))this.draft['mailAgentId']=null;for(const key of ['evaluationAgentId','letterAgentId','mailAgentId','jobPlatformId','integrationId','browserProfileId','browserAgentId','resumeAgentId'])if(this.draft[key]==='')this.draft[key]=null;await this.api(this.section()+(this.draft['id']?'/'+this.draft['id']:''),this.draft['id']?'PUT':'POST',this.draft);this.editing.set(false);this.message.set('Сохранено.');});}
+  async save() {
+    if (this.saving()) return;
+    const section = this.section(), draft = this.draft;
+    if (section === 'accounts' && this.addingPlatform) { await this.saveInlinePlatform(); return; }
+    await this.action(async () => {
+      if (section === 'integrations') {
+        if (draft['kind'] === 'gmail' && !draft['endpoint']) draft['endpoint'] = this.gmailEndpoint;
+        if (!['gmail','hh-chats','feedback-json'].includes(draft['kind'])) draft['mailAgentId'] = null;
+      }
+      if (section === 'workflows' && draft['executionMode'] !== 'browser') {
+        Object.assign(draft, {autoSubmit: false, browserProfileId: null, browserAgentId: null, resumeMode: 'fixed', resumeAgentId: null});
+      }
+      for (const key of ['evaluationAgentId','letterAgentId','mailAgentId','jobPlatformId','integrationId','browserProfileId','browserAgentId','resumeAgentId'])
+        if (draft[key] === '') draft[key] = null;
+      await this.api(section + (draft['id'] ? '/' + draft['id'] : ''), draft['id'] ? 'PUT' : 'POST', draft);
+      if (this.draft === draft) this.editing.set(false);
+      return {text: draft['id'] ? 'Изменения сохранены.' : 'Запись создана.'};
+    }, {pending: 'Сохраняем изменения…', returnToTrigger: true});
+  }
   chooseFile(event:Event){this.file=(event.target as HTMLInputElement).files?.[0]??null;}
   uniqueResumes(){return [...new Map((this.data()['resumes']??[]).filter(x=>x['candidateProfileId']===this.profileId).map(x=>[x['id'],x])).values()];}
-  async upload(){if(!this.file||!this.profileId){this.error.set('Выберите профиль и PDF.');return;}await this.action(async()=>{
+  async upload(){if(!this.file||!this.profileId){this.actionError('Выберите профиль и PDF.');return;}await this.action(async()=>{
     const form=new FormData();form.append('profileId',this.profileId);form.append('file',this.file!);if(this.resumeId)form.append('resumeId',this.resumeId);
-    await this.api('resumes','POST',form);this.message.set('Версия резюме загружена.');this.file=null;});}
-  async action(task:()=>Promise<void>){if(this.saving())return false;this.pollRequest?.abort();this.saving.set(true);this.error.set('');this.message.set('');try{await task();await this.refresh();return true;}
-    catch(e){this.error.set((e as Error).message);return false;}finally{this.saving.set(false);}}
-  async command(path:string,body:unknown={}){
-    return this.action(async()=>{
-      const value=await this.api(path,'POST',body);
-      this.result.set(JSON.stringify(value,null,2));
-      const isRun=path.endsWith('/run');
-      if(isRun&&path.startsWith('workflows/'))
-        this.message.set(value?.alreadyQueued?'Следующий прогон уже в очереди.':'Прогон поставлен в очередь и начнётся, когда освободится workflow.');
-      else if(isRun&&path.startsWith('tasks/'))
-        this.message.set('Задание поставлено в очередь. Проверьте «Запуски заданий»; Worker должен быть запущен.');
-        else if(path.startsWith('integrations/')&&path.endsWith('/pull')&&value?.queued)
-          this.message.set('Проверка в очереди. Если идёт поиск, она начнётся после его завершения.');
-      else this.message.set('Действие выполнено.');
-    });
+    await this.api('resumes','POST',form);this.file=null;return {text: 'Версия резюме загружена.'};}, {pending: 'Загружаем PDF…'});}
+  private async action(task: () => Promise<ActionOutcome | void>, options: ActionOptions = {}) {
+    if (this.saving()) return false;
+    const scope = options.scope ?? this.actionScope();
+    const label = this.interaction?.label;
+    const pending: ActionFeedback = {scope, state: 'pending',
+      text: options.pending ?? (label ? '«' + label + '» — выполняется…' : 'Выполняется…')};
+    const successScope = options.returnToTrigger ? this.panelOrigin : scope;
+    this.pollRequest?.abort();
+    this.feedback.set(pending);
+    this.saving.set(true);
+    try {
+      const outcome = await task();
+      await this.refresh();
+      if (this.feedback() === pending) {
+        this.feedback.set(outcome?.text ? {...outcome, scope: successScope, state: outcome.state ?? 'success'} : null);
+      }
+      return true;
+    } catch (error) {
+      if (this.feedback() === pending) this.actionError((error as Error).message, scope);
+      return false;
+    } finally {
+      this.saving.set(false);
+    }
+  }
+
+  private queuedAction(text: string, taskId?: string): ActionOutcome {
+    return {
+      state: 'queued', text,
+      link: taskId ? {href: '#runs?task=' + encodeURIComponent(taskId), label: 'Запуски этого задания'} : undefined,
+    };
+  }
+
+  async command(path: string, body: unknown = {}, options: ActionOptions = {}) {
+    return this.action(async () => this.commandOutcome(path, await this.api(path, 'POST', body)), options);
+  }
+
+  private commandOutcome(path: string, value: any): ActionOutcome {
+    const [section, id, operation] = path.split('/');
+    if (operation === 'run') {
+      return this.queuedAction(
+        value?.alreadyQueued ? 'Следующий прогон уже в очереди.' : 'Запуск в очереди.',
+        value?.taskId ?? (section === 'tasks' ? id : undefined),
+      );
+    }
+    if (operation === 'pull') {
+      if (value?.queued) return this.queuedAction('Проверка источника в очереди мониторинга.', value.taskId);
+      if (value?.status === 'Preview') return {
+        text: 'Импорт готов к проверке. Пока ничего не добавлено.',
+        link: {href: this.recordLink('imports', value.id), label: 'Проверить импорт'},
+      };
+      const count = typeof value?.added === 'number' ? ' Добавлено: ' + value.added + '.' :
+        typeof value?.updated === 'number' ? ' Обновлено: ' + value.updated + '.' : '';
+      return {text: 'Источник прочитан.' + count};
+    }
+    if (path === 'browser/dry-run') return {
+      state: value?.confirmed ? 'success' : 'error',
+      text: value?.confirmed ? 'Браузер прошёл проверку.' : 'Браузер не прошёл проверку.',
+      result: value?.evidence ? {title: 'Подробности проверки браузера', content: value.evidence} : undefined,
+    };
+    if (section === 'agents' && operation === 'execute') return {
+      state: value?.status === 'Succeeded' ? 'success' : 'error',
+      text: value?.status === 'Succeeded' ? 'Агент завершил работу.' : 'Агент не завершил работу успешно.',
+      result: value?.output ? {title: 'Ответ агента', content: value.output} : undefined,
+      link: value?.executionId ? {href: this.recordLink('executions', value.executionId), label: 'Открыть запуск агента'} : undefined,
+    };
+    if (section === 'mcp' && operation === 'discover') return {
+      text: 'Список инструментов получен.',
+      result: {title: 'Доступные инструменты', content: JSON.stringify(value, null, 2)},
+    };
+    if (section === 'providers' && operation === 'test') return {text: 'Провайдер ответил на проверочный запрос.'};
+    if (section === 'services') return {text: operation === 'start' ? 'Команда запуска принята.' :
+      operation === 'pause' ? 'Служба поставлена на паузу.' : 'Команда остановки принята.'};
+    if (section === 'tasks') return {text: operation === 'pause' ? 'Расписание на паузе.' :
+      operation === 'resume' ? 'Расписание включено.' : 'Запрошена остановка задания.'};
+    if (section === 'browser-profiles') return {text: operation === 'open' ? 'Браузер открыт.' : 'Браузер закрыт.'};
+    if (section === 'platforms') return {
+      text: 'Найдено: ' + value.discovered + '. Добавлено: ' + value.added + '.',
+    };
+    if (section === 'resumes' && operation === 'primary') return {text: 'Резюме назначено основным.'};
+    if (section === 'imports') return {text: 'Импорт подтверждён. Добавлено: ' + value.added +
+      ', дубликатов: ' + value.duplicates + ', конфликтов: ' + value.conflicts + '.'};
+    if (section === 'feedback') return {text: operation === 'link' ? 'Сообщение связано с откликом.' : 'Сообщение отмечено обработанным.'};
+    if (section === 'notifications') return {text: 'Уведомление прочитано.'};
+    if (section === 'dossier-proposals') return {text: 'Досье профиля обновлено.'};
+    if (operation === 'record-manual-submission') return {text: 'Ручная отправка зафиксирована.'};
+    if (operation === 'mark-unknown') return {text: 'Результат отмечен как неизвестный.'};
+    if (operation === 'test-submit') return {
+      state: value?.outcome === 'TestConfirmed' ? 'success' : 'error',
+      text: value?.outcome === 'TestConfirmed' ? 'Тестовая отправка подтверждена.' : 'Тестовая отправка не подтверждена.',
+      result: value?.evidence ? {title: 'Подробности тестовой отправки', content: value.evidence} : undefined,
+    };
+    return {text: 'Действие выполнено.'};
   }
   async evaluate(row:Row,reevaluate=false){
     if(this.saving())return;
-    if(!this.profileId){this.error.set('Сначала выберите профиль.');return;}
+    if(!this.profileId){this.actionError('Сначала выберите профиль.');return;}
     if(this.latestEvaluation(row)&&!reevaluate){this.showEvaluation(row);return;}
     if(reevaluate&&!confirm('Повторно оценить вакансию «'+row['title']+'» для выбранного профиля? Будет сохранена новая оценка; предыдущие останутся в истории.'))return;
-    await this.action(async()=>{const value=await this.api('vacancies/'+row['id']+'/evaluate','POST',{profileId:this.profileId,reevaluate});this.result.set(JSON.stringify(value,null,2));this.message.set(reevaluate?'Новая оценка сохранена. Предыдущие оценки доступны в истории.':'Оценка сохранена.');});
+    await this.action(async () => {
+      const assessment = await this.api('vacancies/' + row['id'] + '/evaluate', 'POST', {profileId: this.profileId, reevaluate});
+      return {text: reevaluate ? 'Новая оценка сохранена.' : 'Оценка сохранена.',
+        link: assessment?.id ? {href: this.recordLink('evaluations', assessment.id), label: 'Открыть оценку'} : undefined};
+    }, {pending: 'Оцениваем вакансию…'});
   }
   async removeVacancy(row:Row){
     if(this.saving()||!confirm('Удалить вакансию «'+row['title']+'» из поиска для всех профилей? Она будет перемещена в архив; оценки, отклики и PDF сохранятся.'))return;
-    await this.action(async()=>{await this.api('vacancies/'+row['id'],'DELETE');this.message.set('Вакансия удалена из поиска. Восстановить её можно в архиве.');});
+    await this.action(async()=>{await this.api('vacancies/'+row['id'],'DELETE');return {text: 'Вакансия удалена из поиска. Восстановить её можно в архиве.'};});
   }
   async removeProfileAnswer(row:Row){
     if(!confirm('Удалить этот ответ из банка профиля?')) return;
-    await this.action(async()=>{await this.api('profile-answers/'+row['id']+'?profileId='+row['candidateProfileId']+'&revision='+row['revision'],'DELETE');this.message.set('Ответ удалён.');});
+    await this.action(async()=>{await this.api('profile-answers/'+row['id']+'?profileId='+row['candidateProfileId']+'&revision='+row['revision'],'DELETE');return {text: 'Ответ удалён.'};});
   }
   sourceHost(url:string){try{return new URL(url).hostname;}catch{return url;}}
-  async restoreVacancy(row:Row){await this.action(async()=>{await this.api('vacancies/'+row['id']+'/restore','POST',{});this.message.set('Вакансия восстановлена в поиске.');});}
-  async execute(){if(this.activeAgent)await this.command('agents/'+this.activeAgent['id']+'/execute',{input:this.agentInput});}
+  async restoreVacancy(row:Row){await this.action(async()=>{await this.api('vacancies/'+row['id']+'/restore','POST',{});return {text: 'Вакансия восстановлена в поиске.'};});}
+  async execute(){if(this.activeAgent)await this.command('agents/'+this.activeAgent['id']+'/execute',{input:this.agentInput}, {pending: 'Агент выполняет запрос…'});}
   vacancyUrl(row:Row){
     const url=(this.data()['vacancies']??[]).find(v=>v['id']===row['vacancyId'])?.['url'];
     return typeof url==='string'&&['https://','http://'].some(prefix=>url.toLowerCase().startsWith(prefix))?url:null;
@@ -1001,5 +1419,5 @@ export class App implements OnInit, OnDestroy {
     if(map[key]){const row=(this.data()[map[key]]??[]).find(x=>x['id']===value);if(row)return row['name']??row['title']??(row['vacancyId']?this.display('vacancyId',row['vacancyId']):value);}
     if(key==='role')return value==='search'?'Поиск':'Мониторинг';if(typeof value==='boolean')return value?'Да':'Нет';if(key.endsWith('At')&&value)return workspaceTime(String(value));return String(value??'—');}
   async removeBrowser(row:Row){if(!confirm('Удалить профиль «'+row['name']+'» и сохранённую авторизацию?'))return;
-    await this.action(async()=>{await this.api('browser-profiles/'+row['id']+'?confirm=true','DELETE');});}
+    await this.action(async()=>{await this.api('browser-profiles/'+row['id']+'?confirm=true','DELETE');return {text: 'Браузерный профиль удалён.'};});}
 }

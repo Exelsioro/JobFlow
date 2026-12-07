@@ -1,0 +1,56 @@
+.action-dialog {
+  width: min(46rem, calc(100% - 2rem));
+  max-height: calc(100dvh - 2rem);
+  max-width: none;
+  padding: 0;
+  border: 0;
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 16px 48px rgb(0 0 0 / 24%);
+  overscroll-behavior: contain;
+}
+
+.action-dialog[open] { display: flex; flex-direction: column; }
+.action-dialog::backdrop { background: var(--scrim); }
+.action-dialog-wide { width: min(72rem, calc(100% - 2rem)); }
+.action-dialog-body { overflow: auto; overscroll-behavior: contain; }
+.action-dialog-body > .editor { margin: 0; border: 0; }
+.action-dialog-body h2 { overflow-wrap: anywhere; }
+.action-dialog-body h2:focus { outline-offset: 4px; }
+.action-details pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.action-feedback {
+  margin-block: 0.5rem;
+  padding: 0.65rem 0.85rem;
+  border-radius: 5px;
+  background: var(--subtle);
+  color: var(--ink);
+  font-size: 0.875rem;
+  overflow-wrap: anywhere;
+}
+
+.action-feedback[data-state='success'] { background: var(--positive-bg); color: var(--positive-ink); }
+.action-feedback[data-state='error'] { background: var(--error-bg); color: var(--error-ink); }
+.action-feedback[data-state='queued'] { background: var(--warning-bg); color: var(--warning-ink); }
+.action-feedback a, .action-feedback summary { color: inherit; text-decoration: underline; }
+.action-feedback summary { cursor: pointer; }
+.action-feedback a, .action-feedback details { display: block; margin-top: 0.3rem; }
+.action-feedback pre { max-height: min(30dvh, 18rem); background: var(--surface); color: var(--ink); }
+.action-dialog-feedback { flex: none; }
+.action-dialog-feedback:has(.action-feedback) { border-top: 1px solid var(--line); padding-inline: 1rem; }
+
+.action-fallback {
+  position: fixed;
+  z-index: 20;
+  inset: auto 1rem 1rem auto;
+  width: min(24rem, calc(100% - 2rem));
+}
+
+.action-fallback .action-feedback { box-shadow: 0 5px 20px rgb(0 0 0 / 20%); }
+.action-fallback .text-button { color: inherit; padding-inline: 0; }
+:host:has(.local-action-feedback:not(details:not([open]) .local-action-feedback)) .action-fallback { display: none; }
+
+@media (max-width: 600px) {
+  .action-dialog { width: calc(100% - 1rem); max-height: calc(100dvh - 1rem); }
+}
